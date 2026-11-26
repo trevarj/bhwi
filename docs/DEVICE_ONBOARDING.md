@@ -42,11 +42,9 @@ to add or maintain support for a hardware wallet in BHWI.
 
 - Local code (gated behind the `bitbox` cargo feature):
   - [Interpreter](../bhwi/src/bitbox/interpreter.rs)
-  - [Bitcoin request/response builders](../bhwi/src/bitbox/api.rs)
-  - [Protobuf messages](../bhwi/src/bitbox/proto.rs)
+  - [Pinned protocol-only dependency](../Cargo.toml) for wire messages, signing primitives and framing
   - [Noise pairing state](../bhwi/src/bitbox/noise.rs)
-  - [U2F-HID framing](../bhwi/src/bitbox/u2f.rs)
-  - [PSBT signing](../bhwi/src/bitbox/sign.rs)
+  - [HID transport](../bhwi-async/src/transport/bitbox/hid.rs)
   - [Wallet policy handling](../bhwi/src/bitbox/policy.rs)
   - [E2E docs](BITBOX.md)
 - Upstream references:

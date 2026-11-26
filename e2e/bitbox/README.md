@@ -23,6 +23,12 @@ HID); everything above it — noise pairing, protobuf, signing — is exercised 
    cargo test -p bhwi-e2e-bitbox
    ```
 
+The **BitBox vendor compatibility** CI job needs no simulator. Run it locally
+with `nix develop -c cargo test --locked -p bhwi-e2e-bitbox --test vendor_compat`.
+It drives the BHWI interpreter and HID transport against fixed wire fixtures,
+covering encrypted exchanges, xpub framing, NOTREADY polling, and firmware
+rejection before signing.
+
 ## Notes
 
 - Each test pairs (the simulator auto-confirms) and seeds the device with its fixed BIP39

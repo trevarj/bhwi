@@ -43,6 +43,14 @@ Keys require public origins and exactly `/<0;1>/*`; legacy wrappers, duplicate
 xpubs and custom or hardened child derivations are unsupported.
 Other Miniscript policies and no-policy singlesig signing keep their existing routes.
 
+Before signing, BHWI reads the firmware version over the paired Noise session.
+PSBT signing requires firmware 9.15.0 or later; message signing requires 9.5.0
+or later. Firmware before 9.22.0 displays owned outputs from other accounts as
+external outputs. OP_RETURN outputs require 9.24.0 or later.
+
+Custom drivers should use BHWI's `SingleSigType` and `ScriptConfigWithKeypath`
+instead of the removed BitBox protobuf command inputs.
+
 The firmware regression checks both wrappers/networks and owned-key indices,
 exact receive/change addresses, both cosigner orders, preserved partials and
 cryptographic verification/finalization:
@@ -87,8 +95,8 @@ restarts it before continuing.
 ## Upstream references
 
 - [BitBox02 firmware and simulator](https://github.com/BitBoxSwiss/bitbox02-firmware)
-- [bitbox-api-rs](https://github.com/BitBoxSwiss/bitbox-api-rs) — the reference
-  Rust client the BHWI protocol code was ported from.
+- [bitbox-api-rs](https://github.com/BitBoxSwiss/bitbox-api-rs). BHWI uses the
+  [pinned fork](../Cargo.toml) for protocol primitives without its client or I/O.
 
 The pinned simulator binary is downloaded from the firmware repository's release
 assets; the version and hash are recorded in [`flake.nix`](../flake.nix).
