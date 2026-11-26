@@ -1,12 +1,17 @@
 //! BitBox02 wallet policy templates and key origins.
 
-use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, Xpub};
+use std::collections::BTreeMap;
+
+use bitbox_api::btc::{self, OurKey};
+use bitbox_api::pb;
+use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource, Xpub};
+use bitcoin::psbt::Psbt;
+use bitcoin::secp256k1::{PublicKey, Secp256k1, VerifyOnly};
 use miniscript::descriptor::{
     Descriptor, DescriptorPublicKey, ShInner, WalletPolicy, Wildcard, WshInner,
 };
 
-use super::error::BitBoxError;
-use super::proto as pb;
+use super::{MultisigScriptType, error::BitBoxError};
 
 /// Resolved wallet policy, lowered to native sorted multisig or BIP-388 Miniscript.
 #[derive(Clone, Debug)]
@@ -15,7 +20,7 @@ pub struct Policy {
     pub template: String,
     /// Extended keys indexed by the template's placeholders.
     pub pubkeys: Vec<KeyInfo>,
-    multisig: Option<(u32, pb::btc_script_config::multisig::ScriptType)>,
+    multisig: Option<(u32, MultisigScriptType)>,
 }
 
 /// An extended public key and its optional master-key origin.
@@ -70,6 +75,77 @@ impl OwnedAccount {
         }
         Ok(())
     }
+}
+
+fn find_account_key(
+    account: &OwnedAccount,
+    origins: &BTreeMap<PublicKey, KeySource>,
+    secp: &Secp256k1<VerifyOnly>,
+) -> Result<Option<OurKey>, BitBoxError> {
+    let mut found = None;
+    let mut mismatched = false;
+    for (pubkey, (fingerprint, path)) in origins {
+        if *fingerprint != account.fingerprint {
+            continue;
+        }
+        let Some(suffix) = path.as_ref().strip_prefix(account.path.as_ref()) else {
+            continue;
+        };
+        if !matches!(
+            suffix,
+            [
+                ChildNumber::Normal { index: 0 | 1 },
+                ChildNumber::Normal { .. }
+            ]
+        ) {
+            return Err(BitBoxError::BtcSign(
+                "invalid multisig account child path".into(),
+            ));
+        }
+        let derived = account
+            .xpub
+            .derive_pub(secp, &suffix)
+            .map_err(|_| BitBoxError::BtcSign("invalid multisig public derivation".into()))?;
+        if derived.public_key != *pubkey {
+            mismatched = true;
+            continue;
+        }
+        if found.is_some() {
+            return Err(BitBoxError::BtcSign(
+                "ambiguous multisig input or change keys".into(),
+            ));
+        }
+        found = Some(OurKey::Segwit(*pubkey, path.into()));
+    }
+    if found.is_none() && mismatched {
+        return Err(BitBoxError::BtcSign(
+            "multisig origin public key mismatch".into(),
+        ));
+    }
+    Ok(found)
+}
+
+/// Resolve PSBT origins against the verified account, in input and output order.
+pub(crate) fn resolve_account_keys(
+    psbt: &Psbt,
+    account: &OwnedAccount,
+) -> Result<(Vec<OurKey>, Vec<Option<OurKey>>), BitBoxError> {
+    let secp = Secp256k1::verification_only();
+    let input_keys = psbt
+        .inputs
+        .iter()
+        .map(|input| {
+            find_account_key(account, &input.bip32_derivation, &secp)?.ok_or(
+                BitBoxError::InvalidInput("multisig input has no verified device account key"),
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    let output_keys = psbt
+        .outputs
+        .iter()
+        .map(|output| find_account_key(account, &output.bip32_derivation, &secp))
+        .collect::<Result<_, _>>()?;
+    Ok((input_keys, output_keys))
 }
 
 pub(crate) struct AccountResolver {
@@ -172,18 +248,14 @@ impl Policy {
             .map_err(|_| BitBoxError::InvalidInput("invalid wallet policy"))?;
         let native = match &descriptor {
             Descriptor::Wsh(wsh) => match wsh.as_inner() {
-                WshInner::SortedMulti(threshold) => Some((
-                    threshold,
-                    pb::btc_script_config::multisig::ScriptType::P2wsh,
-                )),
+                WshInner::SortedMulti(threshold) => Some((threshold, MultisigScriptType::P2wsh)),
                 _ => None,
             },
             Descriptor::Sh(sh) => match sh.as_inner() {
                 ShInner::Wsh(wsh) => match wsh.as_inner() {
-                    WshInner::SortedMulti(threshold) => Some((
-                        threshold,
-                        pb::btc_script_config::multisig::ScriptType::P2wshP2sh,
-                    )),
+                    WshInner::SortedMulti(threshold) => {
+                        Some((threshold, MultisigScriptType::P2wshP2sh))
+                    }
                     _ => None,
                 },
                 ShInner::SortedMulti(_) => {
@@ -284,57 +356,34 @@ impl Policy {
                 .ok_or(BitBoxError::InvalidInput(
                     "unresolved multisig device account",
                 ))?;
-            return Ok(pb::BtcScriptConfig {
-                config: Some(pb::btc_script_config::Config::Multisig(
-                    pb::btc_script_config::Multisig {
-                        threshold,
-                        xpubs: self
-                            .pubkeys
-                            .iter()
-                            .map(|key| convert_xpub(&key.xpub))
-                            .collect(),
-                        our_xpub_index: owned_index as u32,
-                        script_type: script_type as i32,
-                    },
-                )),
-            });
+            let xpubs: Vec<_> = self.pubkeys.into_iter().map(|key| key.xpub).collect();
+            return Ok(btc::make_script_config_multisig(
+                threshold,
+                &xpubs,
+                owned_index as u32,
+                script_type.wire(),
+            ));
         }
-        let keys: Vec<pb::KeyOriginInfo> = self
+        let keys: Vec<_> = self
             .pubkeys
             .into_iter()
-            .map(|k| pb::KeyOriginInfo {
-                root_fingerprint: k
-                    .master_fingerprint
-                    .map_or(vec![], |fp| fp.as_bytes().to_vec()),
-                keypath: k.path.as_ref().map(|p| p.to_u32_vec()).unwrap_or_default(),
-                xpub: Some(convert_xpub(&k.xpub)),
+            .map(|key| btc::KeyOriginInfo {
+                root_fingerprint: key.master_fingerprint,
+                keypath: key.path.as_ref().map(Into::into),
+                xpub: key.xpub,
             })
             .collect();
-        Ok(pb::BtcScriptConfig {
-            config: Some(pb::btc_script_config::Config::Policy(
-                pb::btc_script_config::Policy {
-                    policy: self.template,
-                    keys,
-                },
-            )),
-        })
-    }
-}
-
-pub(crate) fn convert_xpub(xpub: &Xpub) -> pb::XPub {
-    pb::XPub {
-        depth: vec![xpub.depth],
-        parent_fingerprint: xpub.parent_fingerprint[..].to_vec(),
-        child_num: xpub.child_number.into(),
-        chain_code: xpub.chain_code[..].to_vec(),
-        public_key: xpub.public_key.serialize().to_vec(),
+        Ok(btc::make_script_config_policy(&self.template, &keys))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::str::FromStr;
+
+    use bitcoin::bip32::Xpriv;
+
+    use super::*;
 
     fn policy_from(descriptor: &str) -> Policy {
         let wp = WalletPolicy::from_str(descriptor).unwrap();
@@ -431,7 +480,7 @@ mod tests {
                     let expected_xpubs: Vec<_> = policy
                         .pubkeys
                         .iter()
-                        .map(|key| convert_xpub(&key.xpub))
+                        .map(|key| btc::convert_xpub(&key.xpub))
                         .collect();
                     let expected_path = policy.pubkeys[owned_index].path.clone().unwrap();
                     let mut resolver =
@@ -562,6 +611,124 @@ mod tests {
             assert!(resolver.accept_xpub(&single_candidate, mismatch).unwrap());
             assert!(resolver.finish(single_candidate.clone()).is_err());
         }
+    }
+
+    #[test]
+    fn native_multisig_input_and_change_metadata_fail_closed() {
+        let secp = Secp256k1::new();
+        let root = Xpriv::new_master(bitcoin::Network::Testnet, &[31; 32]).unwrap();
+        let foreign = Xpriv::new_master(bitcoin::Network::Testnet, &[32; 32]).unwrap();
+        let path: DerivationPath = "m/48'/1'/3'/2'".parse().unwrap();
+        let fingerprint = root.fingerprint(&secp);
+        let xpub = |root: &Xpriv, path: &DerivationPath| {
+            Xpub::from_priv(&secp, &root.derive_priv(&secp, path).unwrap())
+        };
+        let ours = xpub(&root, &path);
+        let theirs = xpub(&foreign, &path);
+        let policy = policy_from(&format!(
+            "wsh(sortedmulti(2,[{fingerprint}/{path}]{theirs}/<0;1>/*,[{fingerprint}/{path}]{ours}/<0;1>/*))"
+        ));
+        let mut resolver =
+            AccountResolver::new(&policy, fingerprint, bitcoin::Network::Testnet).unwrap();
+        assert!(!resolver.accept_xpub(&policy, ours).unwrap());
+        assert!(resolver.accept_xpub(&policy, ours).unwrap());
+        let (_, account) = resolver.finish(policy).unwrap();
+        let child = |root: &Xpriv, path: &DerivationPath| xpub(root, path).public_key;
+        let origins = |path: &DerivationPath| {
+            // A foreign key claiming the same fingerprint and path must not be selected.
+            BTreeMap::from([
+                (child(&foreign, path), (account.fingerprint, path.clone())),
+                (child(&root, path), (account.fingerprint, path.clone())),
+            ])
+        };
+        let input_path = account.address_path(false, 7).unwrap();
+        let change_path = account.address_path(true, 9).unwrap();
+        let input_key = child(&root, &input_path);
+        let change_key = child(&root, &change_path);
+        let output = bitcoin::TxOut {
+            value: bitcoin::Amount::ZERO,
+            script_pubkey: bitcoin::ScriptBuf::new(),
+        };
+        let mut psbt = Psbt::from_unsigned_tx(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![output; 2],
+        })
+        .unwrap();
+        psbt.inputs[0].bip32_derivation = origins(&input_path);
+        psbt.outputs[1].bip32_derivation = origins(&change_path);
+
+        let (inputs, outputs) = resolve_account_keys(&psbt, &account).unwrap();
+        assert!(matches!(
+            inputs.as_slice(),
+            [OurKey::Segwit(key, path)]
+                if *key == input_key && *path == bitbox_api::Keypath::from(&input_path)
+        ));
+        assert!(matches!(
+            outputs.as_slice(),
+            [None, Some(OurKey::Segwit(key, path))]
+                if *key == change_key && *path == bitbox_api::Keypath::from(&change_path)
+        ));
+
+        let check_btc_sign = |psbt: &Psbt, expected: &str| {
+            assert!(matches!(
+                resolve_account_keys(psbt, &account),
+                Err(BitBoxError::BtcSign(message)) if message == expected
+            ));
+        };
+        let mut missing = psbt.clone();
+        missing.inputs[0].bip32_derivation.clear();
+        assert!(matches!(
+            resolve_account_keys(&missing, &account),
+            Err(BitBoxError::InvalidInput(
+                "multisig input has no verified device account key"
+            ))
+        ));
+        let mut wrong_input = psbt.clone();
+        wrong_input.inputs[0].bip32_derivation.remove(&input_key);
+        check_btc_sign(&wrong_input, "multisig origin public key mismatch");
+        let mut wrong_change = psbt.clone();
+        wrong_change.outputs[1].bip32_derivation.remove(&change_key);
+        check_btc_sign(&wrong_change, "multisig origin public key mismatch");
+
+        for origin in [
+            (account.fingerprint, "m/48'/1'/4'/2'/0/7".parse().unwrap()),
+            (Fingerprint::from([0; 4]), input_path.clone()),
+        ] {
+            let mut wrong = psbt.clone();
+            wrong.inputs[0].bip32_derivation.insert(input_key, origin);
+            check_btc_sign(&wrong, "multisig origin public key mismatch");
+        }
+        for suffix in ["2/7", "0/7'", "0/7/0", "0", ""] {
+            let path = if suffix.is_empty() {
+                account.path.clone()
+            } else {
+                format!("{}/{suffix}", account.path).parse().unwrap()
+            };
+            let mut wrong = psbt.clone();
+            wrong.inputs[0]
+                .bip32_derivation
+                .insert(input_key, (account.fingerprint, path.clone()));
+            check_btc_sign(&wrong, "invalid multisig account child path");
+            let mut wrong = psbt.clone();
+            wrong.outputs[1]
+                .bip32_derivation
+                .insert(change_key, (account.fingerprint, path));
+            check_btc_sign(&wrong, "invalid multisig account child path");
+        }
+        let extra_path = account.address_path(false, 8).unwrap();
+        let extra_key = child(&root, &extra_path);
+        let extra_origin = (account.fingerprint, extra_path);
+        let mut ambiguous = psbt.clone();
+        ambiguous.inputs[0]
+            .bip32_derivation
+            .insert(extra_key, extra_origin.clone());
+        check_btc_sign(&ambiguous, "ambiguous multisig input or change keys");
+        psbt.outputs[1]
+            .bip32_derivation
+            .insert(extra_key, extra_origin);
+        check_btc_sign(&psbt, "ambiguous multisig input or change keys");
     }
 
     #[test]

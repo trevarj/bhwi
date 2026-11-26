@@ -2,22 +2,20 @@
 
 use std::marker::PhantomData;
 
+use bitbox_api::{antiklepto, api, btc, pb};
 use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, Xpub};
 use bitcoin::psbt::Psbt;
-use prost::Message;
+use semver::Version;
 
 use crate::Interpreter;
 
-use super::api;
-use super::error::{BitBoxDeviceError, BitBoxError};
+use super::error::{BitBoxDeviceError, BitBoxError, from_vendor};
 use super::noise::{HandshakeState, NoiseState};
-use super::proto as pb;
-use super::sign::{OurKey, Transaction, TxOutput, apply_signatures, is_schnorr};
+use super::policy;
 use super::{
     OP_HER_COMEZ_TEH_HANDSHAEK, OP_I_CAN_HAS_HANDSHAEK, OP_I_CAN_HAS_PAIRIN_VERIFICASHUN,
-    OP_NOISE_MSG, OP_UNLOCK, RESPONSE_SUCCESS, SetupMode,
+    OP_NOISE_MSG, OP_UNLOCK, RESPONSE_SUCCESS, ScriptConfigWithKeypath, SetupMode, SingleSigType,
 };
-use super::{antiklepto, policy};
 
 /// BitBox02 commands using the interpreter's selected network.
 #[derive(Clone, Debug)]
@@ -40,7 +38,7 @@ pub enum BitBoxCommand {
         /// Address derivation path.
         keypath: DerivationPath,
         /// Native SegWit, wrapped SegWit, or Taproot script type.
-        simple_type: pb::btc_script_config::SimpleType,
+        simple_type: SingleSigType,
         /// Whether to display the address on the device.
         display: bool,
     },
@@ -71,7 +69,7 @@ pub enum BitBoxCommand {
         psbt: Box<Psbt>,
         /// Optional pre-computed script config with keypath. If `None`, the interpreter
         /// infers per-input from the PSBT's redeem/witness scripts (single-sig only).
-        force_script_config: Option<pb::BtcScriptConfigWithKeypath>,
+        force_script_config: Option<ScriptConfigWithKeypath>,
         /// Optional registered wallet policy to sign under. Resolved into a forced script
         /// config once the device fingerprint is known (needed for multisig/miniscript).
         policy: Option<policy::Policy>,
@@ -81,7 +79,7 @@ pub enum BitBoxCommand {
         /// Signing key derivation path.
         keypath: DerivationPath,
         /// Single-key script type for message signing.
-        simple_type: pb::btc_script_config::SimpleType,
+        simple_type: SingleSigType,
         /// Message bytes to sign.
         message: Vec<u8>,
     },
@@ -215,10 +213,13 @@ enum State {
     WaitPairingConfirm(HandshakeState, Option<String>),
     // Standard encrypted query flow.
     WaitEncryptedResponse(EncryptedContext),
-    // Sign PSBT: two-phase — first fetch our fingerprint, then drive the sign loop.
-    SignPsbtWaitFingerprint(SignInit),
+    SignPsbtWaitInfo(SignInit),
+    SignPsbtWaitFingerprint(SignInit, Version),
     SignPsbtWaitNext(Box<SignCtx>),
-    // Sign message: two-phase anti-klepto handshake.
+    SignMessageWaitInfo {
+        config: ScriptConfigWithKeypath,
+        message: Vec<u8>,
+    },
     SignMessageWaitCommitment {
         host_nonce: [u8; 32],
     },
@@ -264,7 +265,7 @@ struct RestoreInit {
 
 struct SignInit {
     psbt: Box<Psbt>,
-    force_script_config: Option<pb::BtcScriptConfigWithKeypath>,
+    force_script_config: Option<ScriptConfigWithKeypath>,
     policy: Option<policy::Policy>,
 }
 
@@ -295,6 +296,7 @@ enum NativePolicyAction {
     },
     Sign {
         psbt: Box<Psbt>,
+        firmware: Version,
     },
 }
 
@@ -306,11 +308,23 @@ struct NativePolicyResolution {
 /// Context threaded through every round of the `btc_sign` loop.
 struct SignCtx {
     psbt: Box<Psbt>,
-    transaction: Transaction,
-    our_keys: Vec<OurKey>,
+    transaction: btc::Transaction,
+    our_keys: Vec<btc::OurKey>,
+    output_script_config_indices: Vec<Option<u32>>,
     sigs: Vec<Vec<u8>>,
     is_inputs_pass2: bool,
     phase: SignPhase,
+}
+
+impl SignCtx {
+    fn prev_tx(&self, index: u32) -> Result<&btc::PrevTx, BitBoxError> {
+        self.transaction
+            .inputs
+            .get(index as usize)
+            .ok_or(BitBoxError::UnexpectedResponse)?
+            .get_prev_tx()
+            .map_err(from_vendor)
+    }
 }
 
 /// What the previous round of the sign loop just did — determines how the next response
@@ -409,18 +423,36 @@ fn plain_transmit(bytes: Vec<u8>) -> BitBoxTransmit {
     }
 }
 
-fn build_sign_init_request(coin: pb::BtcCoin, tx: &Transaction) -> pb::request::Request {
-    pb::request::Request::BtcSignInit(pb::BtcSignInitRequest {
-        coin: coin as _,
-        script_configs: tx.script_configs.clone(),
-        output_script_configs: vec![],
-        version: tx.version,
-        num_inputs: tx.inputs.len() as _,
-        num_outputs: tx.outputs.len() as _,
-        locktime: tx.locktime,
-        format_unit: pb::btc_sign_init_request::FormatUnit::Default as _,
-        contains_silent_payment_outputs: false,
-    })
+fn coin(network: bitcoin::Network) -> pb::BtcCoin {
+    match network {
+        bitcoin::Network::Bitcoin => pb::BtcCoin::Btc,
+        _ => pb::BtcCoin::Tbtc,
+    }
+}
+
+fn xpub_type(network: bitcoin::Network) -> pb::btc_pub_request::XPubType {
+    match network {
+        bitcoin::Network::Bitcoin => pb::btc_pub_request::XPubType::Xpub,
+        _ => pb::btc_pub_request::XPubType::Tpub,
+    }
+}
+
+fn signing_firmware(
+    response: pb::response::Response,
+    requirement: &'static str,
+) -> Result<Version, BitBoxError> {
+    let info = api::parse_device_info(response).map_err(from_vendor)?;
+    let version = Version::parse(info.version.strip_prefix('v').unwrap_or(&info.version))
+        .map_err(|_| BitBoxError::UnexpectedResponse)?;
+    btc::validate_version(&version, requirement).map_err(from_vendor)?;
+    Ok(version)
+}
+
+fn gen_host_nonce() -> Result<[u8; 32], BitBoxError> {
+    let mut nonce = [0; 32];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|_| BitBoxError::AntiKlepto("failed generating antiklepto host nonce".into()))?;
+    Ok(nonce)
 }
 
 /// Build the full address keypath for a policy address: our account origin path (identified
@@ -453,18 +485,13 @@ fn descriptor_keypath(
 /// Build the forced script config a policy PSBT signs under: the registered policy's script
 /// config plus the account-level keypath of the device's own key (identified by fingerprint).
 fn policy_script_config(
-    policy: &policy::Policy,
-    fingerprint: &[u8],
+    policy: policy::Policy,
+    fingerprint: Fingerprint,
 ) -> Result<pb::BtcScriptConfigWithKeypath, BitBoxError> {
     let our_key = policy
         .pubkeys
         .iter()
-        .find(|k| {
-            k.master_fingerprint
-                .map(|fp| fp.as_bytes().to_vec())
-                .as_deref()
-                == Some(fingerprint)
-        })
+        .find(|k| k.master_fingerprint == Some(fingerprint))
         .ok_or(BitBoxError::InvalidInput(
             "device key not found in descriptor policy",
         ))?;
@@ -472,23 +499,9 @@ fn policy_script_config(
         "device key has no origin path in descriptor policy",
     ))?;
     Ok(pb::BtcScriptConfigWithKeypath {
-        script_config: Some(policy.clone().into_script_config(None)?),
+        script_config: Some(policy.into_script_config(None)?),
         keypath: account.to_u32_vec(),
     })
-}
-
-/// Decode a `BtcSignNextResponse` from a top-level `Response`, accepting either the direct
-/// `BtcSignNext` variant or the nested `Btc(BtcResponse::SignNext)` variant.
-fn decode_sign_next(
-    response: pb::response::Response,
-) -> Result<pb::BtcSignNextResponse, BitBoxError> {
-    match response {
-        pb::response::Response::BtcSignNext(next) => Ok(next),
-        pb::response::Response::Btc(pb::BtcResponse {
-            response: Some(pb::btc_response::Response::SignNext(next)),
-        }) => Ok(next),
-        _ => Err(BitBoxError::UnexpectedResponse),
-    }
 }
 
 impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
@@ -507,10 +520,10 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
             .path
             .as_ref()
             .ok_or(BitBoxError::InvalidInput("missing multisig origin"))?;
-        self.build_encrypted(api::xpub_request(
-            api::coin_from_network(self.network),
-            path,
-            api::xpub_type_from_network(self.network),
+        self.build_encrypted(btc::xpub_request(
+            coin(self.network),
+            &path.into(),
+            xpub_type(self.network),
             false,
         ))
     }
@@ -529,21 +542,38 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
 
     fn start_psbt_sign(
         &mut self,
+        firmware: &Version,
         psbt: Box<Psbt>,
         fingerprint: &[u8],
         config: Option<pb::BtcScriptConfigWithKeypath>,
         account: Option<&policy::OwnedAccount>,
     ) -> Result<Vec<u8>, BitBoxError> {
-        let (transaction, our_keys) =
-            Transaction::from_psbt_with_account(fingerprint, &psbt, config, account)?;
-        let bytes = self.build_encrypted(build_sign_init_request(
-            api::coin_from_network(self.network),
-            &transaction,
+        let lowered = match account {
+            Some(account) => {
+                let (inputs, outputs) = policy::resolve_account_keys(&psbt, account)?;
+                btc::Transaction::from_psbt_with_keys(firmware, &psbt, config, inputs, outputs)
+            }
+            None => btc::Transaction::from_psbt(firmware, fingerprint, &psbt, config),
+        }
+        .map_err(from_vendor)?;
+        btc::validate_signing(
+            firmware,
+            &lowered.transaction,
+            &lowered.output_script_configs,
+            &lowered.output_script_config_indices,
+        )
+        .map_err(from_vendor)?;
+        let bytes = self.build_encrypted(btc::sign_init_request(
+            coin(self.network),
+            &lowered.transaction,
+            &lowered.output_script_configs,
+            pb::btc_sign_init_request::FormatUnit::Default,
         ))?;
         self.state = State::SignPsbtWaitNext(Box::new(SignCtx {
             psbt,
-            transaction,
-            our_keys,
+            transaction: lowered.transaction,
+            our_keys: lowered.our_keys,
+            output_script_config_indices: lowered.output_script_config_indices,
             sigs: Vec::new(),
             is_inputs_pass2: false,
             phase: SignPhase::ExpectNext,
@@ -557,20 +587,24 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
         config: pb::BtcScriptConfig,
         account: policy::OwnedAccount,
     ) -> Result<Vec<u8>, BitBoxError> {
-        let coin = api::coin_from_network(self.network);
+        let coin = coin(self.network);
         match action {
             NativePolicyAction::Register { name } => self.start_encrypted_query(
-                api::register_script_config_request(
+                btc::register_script_config_request(
                     coin,
                     config,
-                    Some(&account.path),
+                    Some(&(&account.path).into()),
                     pb::btc_register_script_config_request::XPubType::AutoXpubTpub,
                     Some(&name),
                 ),
                 EncryptedContext::RegisterScriptConfig,
             ),
             NativePolicyAction::IsRegistered => self.start_encrypted_query(
-                api::is_script_config_registered_request(coin, config, Some(&account.path)),
+                btc::is_script_config_registered_request(
+                    coin,
+                    config,
+                    Some(&(&account.path).into()),
+                ),
                 EncryptedContext::IsRegistered,
             ),
             NativePolicyAction::DescriptorAddress {
@@ -588,16 +622,17 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
             NativePolicyAction::Address { keypath, display } => {
                 account.validate_address_path(&keypath)?;
                 self.start_encrypted_query(
-                    api::address_request(coin, &keypath, config, display),
+                    btc::address_request(coin, &(&keypath).into(), config, display),
                     EncryptedContext::Address,
                 )
             }
-            NativePolicyAction::Sign { psbt } => {
+            NativePolicyAction::Sign { psbt, firmware } => {
                 let forced = pb::BtcScriptConfigWithKeypath {
                     script_config: Some(config),
                     keypath: account.path.to_u32_vec(),
                 };
                 self.start_psbt_sign(
+                    &firmware,
                     psbt,
                     account.fingerprint.as_bytes(),
                     Some(forced),
@@ -612,23 +647,21 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
         mut ctx: Box<SignCtx>,
         data: Vec<u8>,
     ) -> Result<SignStep, BitBoxError> {
-        let body = expect_success(&data)?;
-        let decrypted = self.noise.decrypt(body)?;
-        let response = api::decode_response(&decrypted)?;
+        let response = self.decode_encrypted_response(data)?;
 
         // Resolve any prior phase (signature extraction / anti-klepto handshake).
         let next_response = match std::mem::replace(&mut ctx.phase, SignPhase::ExpectNext) {
-            SignPhase::ExpectNext => decode_sign_next(response)?,
+            SignPhase::ExpectNext => btc::parse_sign_next(response).map_err(from_vendor)?,
             SignPhase::ExpectNextWithSig => {
-                let next = decode_sign_next(response)?;
+                let mut next = btc::parse_sign_next(response).map_err(from_vendor)?;
                 if !next.has_signature {
                     return Err(BitBoxError::BtcSign("missing schnorr signature".into()));
                 }
-                ctx.sigs.push(next.signature.clone());
+                ctx.sigs.push(std::mem::take(&mut next.signature));
                 next
             }
             SignPhase::ExpectHostNonce { host_nonce } => {
-                let next = decode_sign_next(response)?;
+                let next = btc::parse_sign_next(response).map_err(from_vendor)?;
                 let ty = pb::btc_sign_next_response::Type::try_from(next.r#type)
                     .map_err(|_| BitBoxError::UnexpectedResponse)?;
                 if ty != pb::btc_sign_next_response::Type::HostNonce {
@@ -636,18 +669,9 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
                 }
                 let signer_commitment = next
                     .anti_klepto_signer_commitment
-                    .as_ref()
                     .ok_or(BitBoxError::UnexpectedResponse)?
-                    .commitment
-                    .clone();
-                let request = pb::request::Request::Btc(pb::BtcRequest {
-                    request: Some(pb::btc_request::Request::AntikleptoSignature(
-                        pb::AntiKleptoSignatureRequest {
-                            host_nonce: host_nonce.to_vec(),
-                        },
-                    )),
-                });
-                let bytes = self.build_encrypted(request)?;
+                    .commitment;
+                let bytes = self.build_encrypted(btc::antiklepto_signature_request(&host_nonce))?;
                 ctx.phase = SignPhase::ExpectAntikleptoSig {
                     host_nonce,
                     signer_commitment,
@@ -658,12 +682,13 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
                 host_nonce,
                 signer_commitment,
             } => {
-                let next = decode_sign_next(response)?;
+                let mut next = btc::parse_sign_next(response).map_err(from_vendor)?;
                 if !next.has_signature {
                     return Err(BitBoxError::BtcSign("missing anti-klepto signature".into()));
                 }
-                antiklepto::verify_ecdsa(&host_nonce, &signer_commitment, &next.signature)?;
-                ctx.sigs.push(next.signature.clone());
+                antiklepto::verify_ecdsa(&host_nonce, &signer_commitment, &next.signature)
+                    .map_err(|e| BitBoxError::AntiKlepto(e.to_string()))?;
+                ctx.sigs.push(std::mem::take(&mut next.signature));
                 next
             }
         };
@@ -679,26 +704,19 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
                 let input = &ctx.transaction.inputs[input_index];
                 let script_config_index = input.script_config_index as usize;
                 let input_is_schnorr =
-                    is_schnorr(&ctx.transaction.script_configs[script_config_index]);
+                    btc::is_schnorr(&ctx.transaction.script_configs[script_config_index]);
                 let perform_antiklepto = ctx.is_inputs_pass2 && !input_is_schnorr;
                 let host_nonce = if perform_antiklepto {
-                    Some(antiklepto::gen_host_nonce()?)
+                    Some(gen_host_nonce()?)
                 } else {
                     None
                 };
-                let request = pb::request::Request::BtcSignInput(pb::BtcSignInputRequest {
-                    prev_out_hash: input.prev_out_hash.clone(),
-                    prev_out_index: input.prev_out_index,
-                    prev_out_value: input.prev_out_value,
-                    sequence: input.sequence,
-                    keypath: input.keypath.to_u32_vec(),
-                    script_config_index: input.script_config_index,
-                    host_nonce_commitment: host_nonce.as_ref().map(|n| {
-                        pb::AntiKleptoHostNonceCommitment {
-                            commitment: antiklepto::host_commit(n).to_vec(),
-                        }
-                    }),
-                });
+                let request = btc::sign_input_request(
+                    input,
+                    host_nonce
+                        .as_ref()
+                        .map(|nonce| antiklepto::host_commit(nonce)),
+                );
                 let bytes = self.build_encrypted(request)?;
 
                 if let Some(nonce) = host_nonce {
@@ -717,68 +735,44 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
                 Ok(SignStep::Continue { ctx, bytes })
             }
             pb::btc_sign_next_response::Type::PrevtxInit => {
-                let prevtx = ctx.transaction.inputs[next_response.index as usize].get_prev_tx()?;
-                let request = pb::request::Request::Btc(pb::BtcRequest {
-                    request: Some(pb::btc_request::Request::PrevtxInit(
-                        pb::BtcPrevTxInitRequest {
-                            version: prevtx.version,
-                            num_inputs: prevtx.inputs.len() as _,
-                            num_outputs: prevtx.outputs.len() as _,
-                            locktime: prevtx.locktime,
-                        },
-                    )),
-                });
+                let prevtx = ctx.prev_tx(next_response.index)?;
+                let request = btc::prevtx_init_request(prevtx);
                 let bytes = self.build_encrypted(request)?;
                 Ok(SignStep::Continue { ctx, bytes })
             }
             pb::btc_sign_next_response::Type::PrevtxInput => {
-                let prevtx = ctx.transaction.inputs[next_response.index as usize].get_prev_tx()?;
-                let prev_input = &prevtx.inputs[next_response.prev_index as usize];
-                let request = pb::request::Request::Btc(pb::BtcRequest {
-                    request: Some(pb::btc_request::Request::PrevtxInput(
-                        pb::BtcPrevTxInputRequest {
-                            prev_out_hash: prev_input.prev_out_hash.clone(),
-                            prev_out_index: prev_input.prev_out_index,
-                            signature_script: prev_input.signature_script.clone(),
-                            sequence: prev_input.sequence,
-                        },
-                    )),
-                });
+                let prevtx = ctx.prev_tx(next_response.index)?;
+                let prev_input = prevtx
+                    .inputs
+                    .get(next_response.prev_index as usize)
+                    .ok_or(BitBoxError::UnexpectedResponse)?;
+                let request = btc::prevtx_input_request(prev_input);
                 let bytes = self.build_encrypted(request)?;
                 Ok(SignStep::Continue { ctx, bytes })
             }
             pb::btc_sign_next_response::Type::PrevtxOutput => {
-                let prevtx = ctx.transaction.inputs[next_response.index as usize].get_prev_tx()?;
-                let prev_output = &prevtx.outputs[next_response.prev_index as usize];
-                let request = pb::request::Request::Btc(pb::BtcRequest {
-                    request: Some(pb::btc_request::Request::PrevtxOutput(
-                        pb::BtcPrevTxOutputRequest {
-                            value: prev_output.value,
-                            pubkey_script: prev_output.pubkey_script.clone(),
-                        },
-                    )),
-                });
+                let prevtx = ctx.prev_tx(next_response.index)?;
+                let prev_output = prevtx
+                    .outputs
+                    .get(next_response.prev_index as usize)
+                    .ok_or(BitBoxError::UnexpectedResponse)?;
+                let request = btc::prevtx_output_request(prev_output);
                 let bytes = self.build_encrypted(request)?;
                 Ok(SignStep::Continue { ctx, bytes })
             }
             pb::btc_sign_next_response::Type::Output => {
-                let output = &ctx.transaction.outputs[next_response.index as usize];
-                let request = pb::request::Request::BtcSignOutput(match output {
-                    TxOutput::Internal(o) => pb::BtcSignOutputRequest {
-                        ours: true,
-                        value: o.value,
-                        keypath: o.keypath.to_u32_vec(),
-                        script_config_index: o.script_config_index,
-                        ..Default::default()
-                    },
-                    TxOutput::External(o) => pb::BtcSignOutputRequest {
-                        ours: false,
-                        value: o.value,
-                        r#type: o.payload.output_type as _,
-                        payload: o.payload.data.clone(),
-                        ..Default::default()
-                    },
-                });
+                let index = next_response.index as usize;
+                let output = ctx
+                    .transaction
+                    .outputs
+                    .get(index)
+                    .ok_or(BitBoxError::UnexpectedResponse)?;
+                let config_index = ctx
+                    .output_script_config_indices
+                    .get(index)
+                    .copied()
+                    .flatten();
+                let request = btc::sign_output_request(output, config_index);
                 let bytes = self.build_encrypted(request)?;
                 Ok(SignStep::Continue { ctx, bytes })
             }
@@ -789,7 +783,7 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
                     our_keys,
                     ..
                 } = *ctx;
-                apply_signatures(&mut psbt, &sigs, &our_keys)?;
+                btc::apply_signatures(&mut psbt, &sigs, &our_keys).map_err(from_vendor)?;
                 Ok(SignStep::Done { psbt })
             }
             pb::btc_sign_next_response::Type::HostNonce
@@ -800,10 +794,7 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
     }
 
     fn build_encrypted(&mut self, request: pb::request::Request) -> Result<Vec<u8>, BitBoxError> {
-        let proto_msg = pb::Request {
-            request: Some(request),
-        };
-        let encoded = proto_msg.encode_to_vec();
+        let encoded = api::encode_request(request);
         let encrypted = self.noise.encrypt(&encoded)?;
         Ok(framed(OP_NOISE_MSG, &encrypted))
     }
@@ -822,18 +813,29 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
         &mut self,
         data: Vec<u8>,
     ) -> Result<pb::response::Response, BitBoxError> {
+        match self.decode_encrypted_body(data)? {
+            pb::response::Response::Error(pb::Error { code, message }) => {
+                Err(BitBoxError::from_reply(code, message))
+            }
+            response => Ok(response),
+        }
+    }
+
+    fn decode_encrypted_body(
+        &mut self,
+        data: Vec<u8>,
+    ) -> Result<pb::response::Response, BitBoxError> {
         let body = expect_success(&data)?;
         let decrypted = self.noise.decrypt(body)?;
-        api::decode_response(&decrypted)
+        let response = api::decode_response(&decrypted)
+            .map_err(|e| BitBoxError::ProtobufDecode(e.to_string()))?;
+        api::response_body(response).map_err(from_vendor)
     }
 
     fn decode_device_action_response(&mut self, data: Vec<u8>) -> Result<bool, BitBoxError> {
-        let body = expect_success(&data)?;
-        let decrypted = self.noise.decrypt(body)?;
-        let response = pb::Response::decode(decrypted.as_slice())?;
-        match response.response {
-            Some(pb::response::Response::Success(_)) => Ok(true),
-            Some(pb::response::Response::Error(pb::Error { code, message })) => {
+        match self.decode_encrypted_body(data)? {
+            pb::response::Response::Success(_) => Ok(true),
+            pb::response::Response::Error(pb::Error { code, message }) => {
                 if BitBoxDeviceError::from_code(code) == BitBoxDeviceError::Generic {
                     Ok(false)
                 } else {
@@ -897,18 +899,14 @@ impl<C, T, R, E> BitBoxInterpreter<'_, C, T, R, E> {
                 Ok(BitBoxResponse::Xpub(xpub))
             }
             (EncryptedContext::Address, R::Pub(p)) => Ok(BitBoxResponse::Address(p.r#pub)),
-            (
-                EncryptedContext::IsRegistered,
-                R::Btc(pb::BtcResponse {
-                    response: Some(pb::btc_response::Response::IsScriptConfigRegistered(x)),
-                }),
-            ) => Ok(BitBoxResponse::IsRegistered(x.is_registered)),
-            (
-                EncryptedContext::RegisterScriptConfig,
-                R::Btc(pb::BtcResponse {
-                    response: Some(pb::btc_response::Response::Success(_)),
-                }),
-            ) => Ok(BitBoxResponse::Registered),
+            (EncryptedContext::IsRegistered, response) => {
+                let registered = btc::parse_is_registered(response).map_err(from_vendor)?;
+                Ok(BitBoxResponse::IsRegistered(registered))
+            }
+            (EncryptedContext::RegisterScriptConfig, response) => {
+                btc::parse_registered(response).map_err(from_vendor)?;
+                Ok(BitBoxResponse::Registered)
+            }
             (EncryptedContext::RestoreFromMnemonic, R::Success(_)) => Ok(BitBoxResponse::TaskDone),
             (EncryptedContext::Backup, R::Success(_)) => Ok(BitBoxResponse::Backup),
             _ => Err(BitBoxError::UnexpectedResponse),
@@ -957,10 +955,10 @@ where
                 if !self.noise.is_paired() {
                     return Err(BitBoxError::Noise("not paired").into());
                 }
-                let coin = api::coin_from_network(self.network);
-                let xpub_type = api::xpub_type_from_network(self.network);
+                let coin = coin(self.network);
+                let xpub_type = xpub_type(self.network);
                 let bytes = self.start_encrypted_query(
-                    api::xpub_request(coin, &keypath, xpub_type, display),
+                    btc::xpub_request(coin, &(&keypath).into(), xpub_type, display),
                     EncryptedContext::Xpub,
                 )?;
                 Ok(encrypted_transmit(bytes).into())
@@ -973,10 +971,10 @@ where
                 if !self.noise.is_paired() {
                     return Err(BitBoxError::Noise("not paired").into());
                 }
-                let coin = api::coin_from_network(self.network);
-                let script_config = api::make_script_config_simple(simple_type);
+                let coin = coin(self.network);
+                let script_config = btc::make_script_config_simple(simple_type.wire());
                 let bytes = self.start_encrypted_query(
-                    api::address_request(coin, &keypath, script_config, display),
+                    btc::address_request(coin, &(&keypath).into(), script_config, display),
                     EncryptedContext::Address,
                 )?;
                 Ok(encrypted_transmit(bytes).into())
@@ -996,10 +994,10 @@ where
                     })?;
                     return Ok(encrypted_transmit(bytes).into());
                 }
-                let coin = api::coin_from_network(self.network);
+                let coin = coin(self.network);
                 let script_config = policy.into_script_config(None)?;
                 let bytes = self.start_encrypted_query(
-                    api::address_request(coin, &keypath, script_config, display),
+                    btc::address_request(coin, &(&keypath).into(), script_config, display),
                     EncryptedContext::Address,
                 )?;
                 Ok(encrypted_transmit(bytes).into())
@@ -1015,10 +1013,10 @@ where
                     })?;
                     return Ok(encrypted_transmit(bytes).into());
                 }
-                let coin = api::coin_from_network(self.network);
+                let coin = coin(self.network);
                 let script_config = policy.into_script_config(None)?;
                 let bytes = self.start_encrypted_query(
-                    api::is_script_config_registered_request(coin, script_config, None),
+                    btc::is_script_config_registered_request(coin, script_config, None),
                     EncryptedContext::IsRegistered,
                 )?;
                 Ok(encrypted_transmit(bytes).into())
@@ -1034,10 +1032,10 @@ where
                     })?;
                     return Ok(encrypted_transmit(bytes).into());
                 }
-                let coin = api::coin_from_network(self.network);
+                let coin = coin(self.network);
                 let script_config = policy.into_script_config(None)?;
                 let bytes = self.start_encrypted_query(
-                    api::register_script_config_request(
+                    btc::register_script_config_request(
                         coin,
                         script_config,
                         None,
@@ -1056,25 +1054,18 @@ where
                 if !self.noise.is_paired() {
                     return Err(BitBoxError::Noise("not paired").into());
                 }
-                let policy = match policy {
-                    Some(policy) if policy.is_native_multisig() => {
-                        if force_script_config.is_some() {
-                            return Err(BitBoxError::InvalidInput(
-                                "native multisig policy cannot override its script config",
-                            )
-                            .into());
-                        }
-                        let bytes = self.start_native_policy(NativePolicyInit {
-                            policy,
-                            action: NativePolicyAction::Sign { psbt },
-                        })?;
-                        return Ok(encrypted_transmit(bytes).into());
-                    }
-                    policy => policy,
-                };
-                // Fetch our master fingerprint before doing the PSBT lowering.
-                let bytes = self.build_encrypted(api::root_fingerprint_request())?;
-                self.state = State::SignPsbtWaitFingerprint(SignInit {
+                if force_script_config.is_some()
+                    && policy
+                        .as_ref()
+                        .is_some_and(policy::Policy::is_native_multisig)
+                {
+                    return Err(BitBoxError::InvalidInput(
+                        "native multisig policy cannot override its script config",
+                    )
+                    .into());
+                }
+                let bytes = self.build_encrypted(api::device_info_request())?;
+                self.state = State::SignPsbtWaitInfo(SignInit {
                     psbt,
                     force_script_config,
                     policy,
@@ -1089,25 +1080,14 @@ where
                 if !self.noise.is_paired() {
                     return Err(BitBoxError::Noise("not paired").into());
                 }
-                let host_nonce = antiklepto::gen_host_nonce()?;
-                let coin = api::coin_from_network(self.network);
-                let request = pb::request::Request::Btc(pb::BtcRequest {
-                    request: Some(pb::btc_request::Request::SignMessage(
-                        pb::BtcSignMessageRequest {
-                            coin: coin as _,
-                            script_config: Some(pb::BtcScriptConfigWithKeypath {
-                                script_config: Some(api::make_script_config_simple(simple_type)),
-                                keypath: keypath.to_u32_vec(),
-                            }),
-                            msg: message,
-                            host_nonce_commitment: Some(pb::AntiKleptoHostNonceCommitment {
-                                commitment: antiklepto::host_commit(&host_nonce).to_vec(),
-                            }),
-                        },
-                    )),
-                });
-                let bytes = self.build_encrypted(request)?;
-                self.state = State::SignMessageWaitCommitment { host_nonce };
+                let bytes = self.build_encrypted(api::device_info_request())?;
+                self.state = State::SignMessageWaitInfo {
+                    config: ScriptConfigWithKeypath {
+                        script_config: super::ScriptConfig::Simple(simple_type),
+                        keypath,
+                    },
+                    message,
+                };
                 Ok(encrypted_transmit(bytes).into())
             }
             BitBoxCommand::ShowDescriptorAddress {
@@ -1187,11 +1167,7 @@ where
                 if !self.noise.is_paired() {
                     return Err(BitBoxError::Noise("not paired").into());
                 }
-                let request =
-                    pb::request::Request::RestoreFromMnemonic(pb::RestoreFromMnemonicRequest {
-                        timestamp,
-                        timezone_offset,
-                    });
+                let request = api::restore_from_mnemonic_request(timestamp, timezone_offset);
                 let bytes =
                     self.start_encrypted_query(request, EncryptedContext::RestoreFromMnemonic)?;
                 Ok(encrypted_transmit(bytes).into())
@@ -1283,25 +1259,46 @@ where
                 self.state = State::Finished(result);
                 Ok(None)
             }
-            State::SignPsbtWaitFingerprint(init) => {
-                let body = expect_success(&data)?;
-                let decrypted = self.noise.decrypt(body)?;
-                let response = api::decode_response(&decrypted)?;
-                let fingerprint = match response {
-                    pb::response::Response::Fingerprint(f) => f.fingerprint,
-                    _ => return Err(BitBoxError::UnexpectedResponse.into()),
-                };
+            State::SignPsbtWaitInfo(init) => {
+                let firmware = signing_firmware(self.decode_encrypted_response(data)?, ">=9.15.0")?;
+                let bytes = self.build_encrypted(api::root_fingerprint_request())?;
+                self.state = State::SignPsbtWaitFingerprint(init, firmware);
+                Ok(Some(encrypted_transmit(bytes).into()))
+            }
+            State::SignPsbtWaitFingerprint(init, firmware) => {
+                let fingerprint =
+                    api::parse_root_fingerprint(self.decode_encrypted_response(data)?)
+                        .map_err(from_vendor)?;
                 let SignInit {
                     psbt,
                     force_script_config,
                     policy,
                 } = init;
+                let policy = match policy {
+                    Some(policy) if policy.is_native_multisig() => {
+                        let bytes = self.resolve_native_policy(
+                            NativePolicyInit {
+                                policy,
+                                action: NativePolicyAction::Sign { psbt, firmware },
+                            },
+                            fingerprint,
+                        )?;
+                        return Ok(Some(encrypted_transmit(bytes).into()));
+                    }
+                    policy => policy,
+                };
                 let force_script_config = match (force_script_config, policy) {
-                    (Some(config), _) => Some(config),
-                    (None, Some(policy)) => Some(policy_script_config(&policy, &fingerprint)?),
+                    (Some(config), _) => Some(config.into_wire()),
+                    (None, Some(policy)) => Some(policy_script_config(policy, fingerprint)?),
                     (None, None) => None,
                 };
-                let bytes = self.start_psbt_sign(psbt, &fingerprint, force_script_config, None)?;
+                let bytes = self.start_psbt_sign(
+                    &firmware,
+                    psbt,
+                    fingerprint.as_bytes(),
+                    force_script_config,
+                    None,
+                )?;
                 Ok(Some(encrypted_transmit(bytes).into()))
             }
             State::SignPsbtWaitNext(ctx) => match self.drive_sign(ctx, data)? {
@@ -1314,23 +1311,24 @@ where
                     Ok(None)
                 }
             },
+            State::SignMessageWaitInfo { config, message } => {
+                signing_firmware(self.decode_encrypted_response(data)?, ">=9.5.0")?;
+                let host_nonce = gen_host_nonce()?;
+                let request = btc::sign_message_request(
+                    coin(self.network),
+                    config.into_wire(),
+                    &message,
+                    antiklepto::host_commit(&host_nonce),
+                );
+                let bytes = self.build_encrypted(request)?;
+                self.state = State::SignMessageWaitCommitment { host_nonce };
+                Ok(Some(encrypted_transmit(bytes).into()))
+            }
             State::SignMessageWaitCommitment { host_nonce } => {
-                let body = expect_success(&data)?;
-                let decrypted = self.noise.decrypt(body)?;
-                let response = api::decode_response(&decrypted)?;
-                let signer_commitment = match response {
-                    pb::response::Response::Btc(pb::BtcResponse {
-                        response: Some(pb::btc_response::Response::AntikleptoSignerCommitment(c)),
-                    }) => c.commitment,
-                    _ => return Err(BitBoxError::UnexpectedResponse.into()),
-                };
-                let request = pb::request::Request::Btc(pb::BtcRequest {
-                    request: Some(pb::btc_request::Request::AntikleptoSignature(
-                        pb::AntiKleptoSignatureRequest {
-                            host_nonce: host_nonce.to_vec(),
-                        },
-                    )),
-                });
+                let response = self.decode_encrypted_response(data)?;
+                let signer_commitment =
+                    btc::parse_signer_commitment(response).map_err(from_vendor)?;
+                let request = btc::antiklepto_signature_request(&host_nonce);
                 let bytes = self.build_encrypted(request)?;
                 self.state = State::SignMessageWaitSig {
                     host_nonce,
@@ -1342,23 +1340,19 @@ where
                 host_nonce,
                 signer_commitment,
             } => {
-                let body = expect_success(&data)?;
-                let decrypted = self.noise.decrypt(body)?;
-                let response = api::decode_response(&decrypted)?;
-                let signature = match response {
-                    pb::response::Response::Btc(pb::BtcResponse {
-                        response: Some(pb::btc_response::Response::SignMessage(m)),
-                    }) => m.signature,
+                let response = self.decode_encrypted_response(data)?;
+                let signature = match btc::btc_response(response).map_err(from_vendor)? {
+                    pb::btc_response::Response::SignMessage(response) => response.signature,
                     _ => return Err(BitBoxError::UnexpectedResponse.into()),
                 };
-                if signature.len() != 65 {
-                    return Err(BitBoxError::InvalidSignature.into());
-                }
-                antiklepto::verify_ecdsa(&host_nonce, &signer_commitment, &signature)?;
+                antiklepto::verify_recoverable_ecdsa(&host_nonce, &signer_commitment, &signature)
+                    .map_err(|e| match e {
+                    antiklepto::Error::InvalidSignature(_) => BitBoxError::InvalidSignature,
+                    _ => BitBoxError::AntiKlepto(e.to_string()),
+                })?;
                 let sig = bitcoin::secp256k1::ecdsa::Signature::from_compact(&signature[..64])
                     .map_err(|_| BitBoxError::InvalidSignature)?;
-                // BIP-137 header for a compressed pubkey: 27 + 4 + recid.
-                let header = 27 + 4 + signature[64];
+                let header = 31 + signature[64];
                 self.state = State::Finished(BitBoxResponse::Signature(header, sig));
                 Ok(None)
             }
@@ -1396,10 +1390,7 @@ where
                 Ok(Some(encrypted_transmit(bytes).into()))
             }
             State::ShowAddrWaitFingerprint(init) => {
-                let body = expect_success(&data)?;
-                let decrypted = self.noise.decrypt(body)?;
-                let response = api::decode_response(&decrypted)?;
-                let fingerprint = match response {
+                let fingerprint = match self.decode_encrypted_response(data)? {
                     pb::response::Response::Fingerprint(f) => f.fingerprint,
                     _ => return Err(BitBoxError::UnexpectedResponse.into()),
                 };
@@ -1429,18 +1420,18 @@ where
                     return Ok(Some(encrypted_transmit(bytes).into()));
                 }
                 let keypath = descriptor_keypath(&policy, Fingerprint::from(&fp), change, index)?;
-                let coin = api::coin_from_network(self.network);
+                let coin = coin(self.network);
                 let script_config = policy.into_script_config(None)?;
-                let bytes = self.build_encrypted(api::address_request(
+                let bytes = self.build_encrypted(btc::address_request(
                     coin,
-                    &keypath,
+                    &(&keypath).into(),
                     script_config,
                     display,
                 ))?;
                 self.state = State::WaitEncryptedResponse(EncryptedContext::Address);
                 Ok(Some(encrypted_transmit(bytes).into()))
             }
-            State::SetupWaitInfo(setup) => {
+            State::SetupWaitInfo(mut setup) => {
                 let response = self.decode_encrypted_response(data)?;
                 let info = match response {
                     pb::response::Response::DeviceInfo(info) => info,
@@ -1453,7 +1444,8 @@ where
                     let bytes = self.start_setup_initialization(setup)?;
                     Ok(Some(encrypted_transmit(bytes).into()))
                 } else {
-                    let bytes = self.build_encrypted(api::set_device_name_request(&setup.label))?;
+                    let name = std::mem::take(&mut setup.label);
+                    let bytes = self.build_encrypted(api::set_device_name_request(name))?;
                     self.state = State::SetupWaitName(setup);
                     Ok(Some(encrypted_transmit(bytes).into()))
                 }
@@ -1510,7 +1502,7 @@ where
                 self.state = State::Finished(BitBoxResponse::DeviceAction(success));
                 Ok(None)
             }
-            State::RestoreWaitInfo(restore) => {
+            State::RestoreWaitInfo(mut restore) => {
                 let response = self.decode_encrypted_response(data)?;
                 let info = match response {
                     pb::response::Response::DeviceInfo(info) => info,
@@ -1527,8 +1519,8 @@ where
                     self.state = State::RestoreWaitMnemonic;
                     Ok(Some(encrypted_transmit(bytes).into()))
                 } else {
-                    let bytes =
-                        self.build_encrypted(api::set_device_name_request(&restore.label))?;
+                    let name = std::mem::take(&mut restore.label);
+                    let bytes = self.build_encrypted(api::set_device_name_request(name))?;
                     self.state = State::RestoreWaitName(restore);
                     Ok(Some(encrypted_transmit(bytes).into()))
                 }
@@ -1629,7 +1621,7 @@ mod tests {
     fn policy_script_config_uses_account_keypath() {
         let policy = policy_from(DECAYING_POLICY);
         let fingerprint = Fingerprint::from_str("f5acc2fd").unwrap();
-        let config = policy_script_config(&policy, &fingerprint.as_bytes()[..]).unwrap();
+        let config = policy_script_config(policy, fingerprint).unwrap();
         assert_eq!(
             config.keypath,
             DerivationPath::from_str("m/48'/1'/0'/2'")
@@ -1648,6 +1640,6 @@ mod tests {
     fn policy_script_config_requires_our_key() {
         let policy = policy_from(DECAYING_POLICY);
         let unknown = Fingerprint::from_str("deadbeef").unwrap();
-        assert!(policy_script_config(&policy, &unknown.as_bytes()[..]).is_err());
+        assert!(policy_script_config(policy, unknown).is_err());
     }
 }

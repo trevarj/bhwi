@@ -4,28 +4,23 @@ use crate::{
 };
 use async_trait::async_trait;
 
-use bhwi::bitbox::u2f::{MAX_LEN, U2fHid};
 pub use bhwi::bitbox::{
     BITBOX02_HID_USAGE_PAGE, BITBOX02_PID, BITBOX02_PRODUCT_STRINGS, BITBOX02_VID,
 };
 use bhwi::device::DeviceId;
+use bitbox_api::{
+    communication::{
+        FIRMWARE_CMD, HWW_REQ_RETRY, HwwStatus, encode_hww_request, parse_hww_response,
+    },
+    u2fframing::{MAX_LEN, U2fHid},
+};
 
 /// BitBox02 USB matching information and the default simulator endpoint.
 pub const BITBOX02_DEVICE_ID: DeviceId = DeviceId::new(BITBOX02_VID)
     .with_pid(BITBOX02_PID)
     .with_emulator_path("tcp:127.0.0.1:15423");
 
-/// U2F HID CMD byte for BitBox02 firmware traffic (`0xC1`).
-const FIRMWARE_CMD: u8 = 0x80 + 0x40 + 0x01;
 const HID_PACKET_LEN: usize = 64;
-
-// HWW-level framing (firmware >= 7.0.0).
-const HWW_REQ_NEW: u8 = 0x00;
-const HWW_REQ_RETRY: u8 = 0x01;
-const HWW_RSP_ACK: u8 = 0x00;
-const HWW_RSP_NOTREADY: u8 = 0x01;
-const HWW_RSP_BUSY: u8 = 0x02;
-const HWW_RSP_NACK: u8 = 0x03;
 
 /// A BitBox02 HID framing or channel failure.
 #[derive(Debug, thiserror::Error)]
@@ -62,8 +57,7 @@ pub enum BitBoxHIDError {
 /// BitBox02 firmware exchanges over 64-byte U2F-style HID reports.
 ///
 /// Polls firmware `NOTREADY` replies until a final response, with no adapter
-/// timeout. Channel timeouts are caller-provided; U2F decoding does not check
-/// continuation sequence numbers.
+/// timeout. Channel timeouts are caller-provided.
 pub struct BitBoxTransportHID<C> {
     channel: C,
     u2f: U2fHid,
@@ -99,11 +93,10 @@ impl<C: Channel> BitBoxTransportHID<C> {
         Ok(())
     }
 
-    async fn read_frame(&mut self) -> Result<Vec<u8>, BitBoxHIDError> {
-        let mut buf = vec![0u8; HID_PACKET_LEN];
+    async fn read_report(&mut self, buf: &mut [u8]) -> Result<(), BitBoxHIDError> {
         let read = self
             .channel
-            .receive(&mut buf)
+            .receive(buf)
             .await
             .map_err(BitBoxHIDError::Read)?;
         if read != HID_PACKET_LEN {
@@ -112,25 +105,19 @@ impl<C: Channel> BitBoxTransportHID<C> {
                 "short read",
             )));
         }
+        Ok(())
+    }
+
+    async fn read_frame(&mut self) -> Result<Vec<u8>, BitBoxHIDError> {
+        let mut buf = vec![0u8; HID_PACKET_LEN];
+        self.read_report(&mut buf).await?;
         loop {
-            match self.u2f.decode(&buf).map_err(|_| BitBoxHIDError::U2f)? {
-                Some(payload) => return Ok(payload),
-                None => {
-                    let mut more = vec![0u8; HID_PACKET_LEN];
-                    let read = self
-                        .channel
-                        .receive(&mut more)
-                        .await
-                        .map_err(BitBoxHIDError::Read)?;
-                    if read != HID_PACKET_LEN {
-                        return Err(BitBoxHIDError::Read(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "short read",
-                        )));
-                    }
-                    buf.extend_from_slice(&more);
-                }
+            if let Some(payload) = self.u2f.decode(&buf).map_err(|_| BitBoxHIDError::U2f)? {
+                return Ok(payload);
             }
+            let len = buf.len();
+            buf.resize(len + HID_PACKET_LEN, 0);
+            self.read_report(&mut buf[len..]).await?;
         }
     }
 
@@ -145,21 +132,24 @@ impl<C: Channel> Transport for BitBoxTransportHID<C> {
     type Error = BitBoxHIDError;
 
     async fn exchange(&mut self, request: &[u8], _encrypted: bool) -> Result<Vec<u8>, Self::Error> {
-        let mut framed = Vec::with_capacity(1 + request.len());
-        framed.push(HWW_REQ_NEW);
-        framed.extend_from_slice(request);
-
-        let mut response = self.query_raw(&framed).await?;
-        // Retry loop for BUSY / NOTREADY.
+        let mut response = {
+            let mut framed = vec![0; request.len().saturating_add(1).min(MAX_LEN)];
+            let len = encode_hww_request(request, &mut framed).map_err(|_| BitBoxHIDError::U2f)?;
+            self.query_raw(&framed[..len]).await?
+        };
         loop {
-            match response.first() {
-                Some(&HWW_RSP_ACK) => return Ok(response.split_off(1)),
-                Some(&HWW_RSP_BUSY) => return Err(BitBoxHIDError::Busy),
-                Some(&HWW_RSP_NACK) => return Err(BitBoxHIDError::Nack),
-                Some(&HWW_RSP_NOTREADY) => {
+            match parse_hww_response(&response)
+                .map_err(|_| BitBoxHIDError::Comm("unexpected HWW response"))?
+            {
+                HwwStatus::Ack(_) => {
+                    response.remove(0);
+                    return Ok(response);
+                }
+                HwwStatus::Busy => return Err(BitBoxHIDError::Busy),
+                HwwStatus::Nack => return Err(BitBoxHIDError::Nack),
+                HwwStatus::NotReady => {
                     response = self.query_raw(&[HWW_REQ_RETRY]).await?;
                 }
-                _ => return Err(BitBoxHIDError::Comm("unexpected HWW response")),
             }
         }
     }
@@ -182,23 +172,104 @@ impl<C: Channel> Transport for BitBoxTransportHID<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::executor::block_on;
+    use std::{cell::RefCell, collections::VecDeque, io};
 
-    struct UnusedChannel;
+    #[derive(Default)]
+    struct ScriptedChannel {
+        reads: VecDeque<Vec<u8>>,
+        writes: RefCell<Vec<Vec<u8>>>,
+    }
 
     #[async_trait(?Send)]
-    impl Channel for UnusedChannel {
-        async fn send(&self, _data: &[u8]) -> Result<usize, std::io::Error> {
-            unreachable!()
+    impl Channel for ScriptedChannel {
+        async fn send(&self, data: &[u8]) -> Result<usize, io::Error> {
+            self.writes.borrow_mut().push(data.to_vec());
+            Ok(data.len())
         }
 
-        async fn receive(&mut self, _data: &mut [u8]) -> Result<usize, std::io::Error> {
-            unreachable!()
+        async fn receive(&mut self, data: &mut [u8]) -> Result<usize, io::Error> {
+            let report = self.reads.pop_front().expect("unexpected HID read");
+            data[..report.len()].copy_from_slice(&report);
+            Ok(report.len())
+        }
+    }
+
+    fn transport(
+        reports: impl IntoIterator<Item = Vec<u8>>,
+    ) -> BitBoxTransportHID<ScriptedChannel> {
+        BitBoxTransportHID::new(ScriptedChannel {
+            reads: reports.into_iter().collect(),
+            ..Default::default()
+        })
+    }
+
+    fn report(payload: &[u8]) -> Vec<u8> {
+        let mut report = vec![0; HID_PACKET_LEN];
+        report[..7].copy_from_slice(&[0xff, 0, 0xff, 0, 0xc1, 0, payload.len() as u8]);
+        report[7..7 + payload.len()].copy_from_slice(payload);
+        report
+    }
+
+    #[test]
+    fn notready_polls_then_returns_ack_payload() {
+        let mut hid = transport([report(&[1]), report(&[0, 0xab, 0xcd])]);
+        assert_eq!(
+            block_on(hid.exchange(&[0x42], false)).unwrap(),
+            [0xab, 0xcd]
+        );
+        assert_eq!(
+            hid.channel.writes.into_inner(),
+            [report(&[0, 0x42]), report(&[1])]
+        );
+    }
+
+    #[test]
+    fn busy_nack_and_invalid_status_do_not_poll() {
+        for response in [&[2][..], &[3], &[4], &[]] {
+            let mut hid = transport([report(response)]);
+            let error = block_on(hid.exchange(&[], false)).unwrap_err();
+            match response {
+                [2] => assert!(matches!(error, BitBoxHIDError::Busy)),
+                [3] => assert!(matches!(error, BitBoxHIDError::Nack)),
+                _ => assert!(matches!(
+                    error,
+                    BitBoxHIDError::Comm("unexpected HWW response")
+                )),
+            }
+            assert_eq!(hid.channel.writes.into_inner(), [report(&[0])]);
+        }
+    }
+
+    #[test]
+    fn short_reports_are_read_errors_but_invalid_continuations_are_framing_errors() {
+        let mut first = report(&[0; 57]);
+        first[6] = 58;
+        let mut short = transport([first.clone(), vec![0; 63]]);
+        let error = block_on(short.exchange(&[], false)).unwrap_err();
+        assert!(matches!(
+            &error,
+            BitBoxHIDError::Read(error) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(short.is_post_write_disconnect(&error));
+
+        let mut bad_cid = vec![0; HID_PACKET_LEN];
+        let mut bad_sequence = bad_cid.clone();
+        bad_cid[..4].copy_from_slice(&[0xff, 0, 0xff, 1]);
+        bad_sequence[..4].copy_from_slice(&first[..4]);
+        bad_sequence[4] = 1;
+        for continuation in [bad_cid, bad_sequence] {
+            let mut hid = transport([first.clone(), continuation]);
+            let error = block_on(hid.exchange(&[], false)).unwrap_err();
+            assert!(matches!(error, BitBoxHIDError::U2f));
+            assert!(!hid.is_post_write_disconnect(&error));
+            assert_eq!(hid.error_kind(&error), ErrorKind::Transport);
         }
     }
 
     #[test]
     fn only_read_errors_are_post_write_disconnects() {
-        let transport = BitBoxTransportHID::new(UnusedChannel);
+        let transport = BitBoxTransportHID::new(ScriptedChannel::default());
         assert!(
             transport.is_post_write_disconnect(&BitBoxHIDError::Read(std::io::Error::from(
                 std::io::ErrorKind::TimedOut

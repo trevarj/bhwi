@@ -4,20 +4,126 @@
 //! signing may infer its configuration without that context. Setup requires
 //! caller-supplied management inputs and rejects a nonempty backup passphrase.
 
-pub mod antiklepto;
-pub mod api;
+use bitbox_api::{btc, pb};
+use bitcoin::bip32::{DerivationPath, Xpub};
+
 pub mod error;
 pub mod interpreter;
 pub mod noise;
 pub mod policy;
-/// Generated BitBox02 protobuf messages.
-pub mod proto;
-pub mod sign;
-pub mod u2f;
 
 pub use interpreter::{
     BitBoxCommand, BitBoxDeviceInfo, BitBoxInterpreter, BitBoxResponse, BitBoxTransmit,
 };
+
+/// Single-key script types supported by BitBox02.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SingleSigType {
+    /// Wrapped SegWit.
+    P2wpkhP2sh,
+    /// Native SegWit.
+    P2wpkh,
+    /// Taproot.
+    P2tr,
+}
+
+impl SingleSigType {
+    fn wire(self) -> pb::btc_script_config::SimpleType {
+        use pb::btc_script_config::SimpleType;
+        match self {
+            Self::P2wpkhP2sh => SimpleType::P2wpkhP2sh,
+            Self::P2wpkh => SimpleType::P2wpkh,
+            Self::P2tr => SimpleType::P2tr,
+        }
+    }
+}
+
+/// Native multisig script wrappers supported by BitBox02.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MultisigScriptType {
+    /// Native SegWit multisig.
+    P2wsh,
+    /// Wrapped SegWit multisig.
+    P2wshP2sh,
+}
+
+impl MultisigScriptType {
+    fn wire(self) -> pb::btc_script_config::multisig::ScriptType {
+        use pb::btc_script_config::multisig::ScriptType;
+        match self {
+            Self::P2wsh => ScriptType::P2wsh,
+            Self::P2wshP2sh => ScriptType::P2wshP2sh,
+        }
+    }
+}
+
+/// Script configuration to use when signing.
+#[derive(Clone, Debug)]
+pub enum ScriptConfig {
+    /// Single-key script.
+    Simple(SingleSigType),
+    /// Native multisig configuration.
+    Multisig {
+        /// Number of required signatures.
+        threshold: u32,
+        /// Account keys in policy order.
+        xpubs: Vec<Xpub>,
+        /// The device's account key index in `xpubs`.
+        our_xpub_index: u32,
+        /// Script wrapper.
+        script_type: MultisigScriptType,
+    },
+    /// BIP-388 policy.
+    Policy {
+        /// Policy template.
+        template: String,
+        /// Account keys and their origins.
+        keys: Vec<policy::KeyInfo>,
+    },
+}
+
+/// Script configuration and its account derivation path.
+#[derive(Clone, Debug)]
+pub struct ScriptConfigWithKeypath {
+    /// Script configuration.
+    pub script_config: ScriptConfig,
+    /// Account path.
+    pub keypath: DerivationPath,
+}
+
+impl ScriptConfigWithKeypath {
+    fn into_wire(self) -> pb::BtcScriptConfigWithKeypath {
+        let config = match self.script_config {
+            ScriptConfig::Simple(kind) => btc::make_script_config_simple(kind.wire()),
+            ScriptConfig::Multisig {
+                threshold,
+                xpubs,
+                our_xpub_index,
+                script_type,
+            } => btc::make_script_config_multisig(
+                threshold,
+                &xpubs,
+                our_xpub_index,
+                script_type.wire(),
+            ),
+            ScriptConfig::Policy { template, keys } => {
+                let keys = keys
+                    .into_iter()
+                    .map(|key| btc::KeyOriginInfo {
+                        root_fingerprint: key.master_fingerprint,
+                        keypath: key.path.as_ref().map(Into::into),
+                        xpub: key.xpub,
+                    })
+                    .collect::<Vec<_>>();
+                btc::make_script_config_policy(&template, &keys)
+            }
+        };
+        pb::BtcScriptConfigWithKeypath {
+            script_config: Some(config),
+            keypath: self.keypath.to_u32_vec(),
+        }
+    }
+}
 
 use std::fmt;
 

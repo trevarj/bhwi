@@ -4,6 +4,7 @@
 // Copyright 2023-2025 Shift Crypto AG. Licensed under the Apache License,
 // Version 2.0 — see BITBOX_LICENSE at the repository root.
 
+use bitbox_api::noise as vendor_noise;
 use noise_protocol::{DH, HandshakeState as NoiseHandshakeState, U8Array};
 use zeroize::Zeroizing;
 
@@ -141,15 +142,9 @@ impl NoiseState {
                 k
             }
         };
-        let mut host = HandshakeState::new(
-            noise_protocol::patterns::noise_xx(),
-            true,
-            b"Noise_XX_25519_ChaChaPoly_SHA256",
-            Some(host_static_key),
-            None,
-            None,
-            None,
-        );
+        let mut host: HandshakeState =
+            vendor_noise::new_handshake(host_static_key, X25519::genkey())
+                .map_err(|_| BitBoxError::Noise("initialize handshake"))?;
         let msg = host
             .write_message_vec(b"")
             .map_err(|_| BitBoxError::Noise("write handshake 1"))?;
@@ -161,42 +156,29 @@ impl NoiseState {
         host: &mut HandshakeState,
         bb02_msg: &[u8],
     ) -> Result<Vec<u8>, BitBoxError> {
-        host.read_message_vec(bb02_msg)
-            .map_err(|_| BitBoxError::Noise("read handshake"))?;
-        host.write_message_vec(b"")
-            .map_err(|_| BitBoxError::Noise("write handshake 2"))
+        vendor_noise::handshake_read_write(host, bb02_msg)
+            .map_err(|_| BitBoxError::Noise("read handshake"))
     }
 
     /// Returns the device's pairing-verification flag and remote static public key.
     ///
-    /// The flag is true only when the acknowledgement bytes equal `[0x01]`.
+    /// The acknowledgement must be `[0x01]` (verify) or `[0x00]` (no request).
     pub fn handshake_finalize(
         host: &mut HandshakeState,
         bb02_msg: &[u8],
     ) -> Result<(bool, Vec<u8>), BitBoxError> {
-        let device_wants_verify = bb02_msg == [0x01];
-        let remote_static = host
-            .get_rs()
-            .ok_or(BitBoxError::Noise("no remote static key"))?;
+        let (device_wants_verify, remote_static) = vendor_noise::handshake_finalize(host, bb02_msg)
+            .map_err(|_| BitBoxError::Noise("finalize handshake"))?;
         Ok((device_wants_verify, remote_static.to_vec()))
     }
 
     /// Formats the first 20 base32 characters of the handshake hash as a pairing code.
     ///
-    /// Expects a 32-byte Noise handshake hash.
-    ///
     /// # Panics
     ///
-    /// Panics if padded base32 encoding produces fewer than 20 characters.
+    /// Panics unless `hash` is a 32-byte Noise handshake hash.
     pub fn pairing_code_from_hash(hash: &[u8]) -> String {
-        let encoded = base32_rfc4648(hash);
-        format!(
-            "{} {}\n{} {}",
-            &encoded[0..5],
-            &encoded[5..10],
-            &encoded[10..15],
-            &encoded[15..20],
-        )
+        vendor_noise::pairing_code_from_hash(hash.try_into().expect("32-byte Noise handshake hash"))
     }
 
     /// Installs transport ciphers from a completed handshake.
@@ -250,45 +232,76 @@ impl NoiseState {
     }
 }
 
-/// Minimal RFC 4648 base32 encoder (upper-case alphabet, padded).
-///
-/// Written inline so bhwi's `bitbox` feature does not depend on the `base32` crate;
-/// the input is only ever a 32-byte handshake hash, so the code path is trivial.
-fn base32_rfc4648(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut out = String::with_capacity(input.len().div_ceil(5) * 8);
-    let mut buffer: u64 = 0;
-    let mut bits: u32 = 0;
-    for &byte in input {
-        buffer = (buffer << 8) | byte as u64;
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            let idx = ((buffer >> bits) & 0x1f) as usize;
-            out.push(ALPHABET[idx] as char);
-        }
-    }
-    if bits > 0 {
-        let idx = ((buffer << (5 - bits)) & 0x1f) as usize;
-        out.push(ALPHABET[idx] as char);
-    }
-    while !out.len().is_multiple_of(8) {
-        out.push('=');
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noise_rust_crypto::sensitive::Sensitive;
 
     #[test]
-    fn base32_matches_reference() {
-        // RFC 4648 §10 test vectors.
-        assert_eq!(base32_rfc4648(b"f"), "MY======");
-        assert_eq!(base32_rfc4648(b"fo"), "MZXQ====");
-        assert_eq!(base32_rfc4648(b"foo"), "MZXW6===");
-        assert_eq!(base32_rfc4648(b"foobar"), "MZXW6YTBOI======");
+    fn pairing_code_formats_a_noise_hash() {
+        assert_eq!(
+            NoiseState::pairing_code_from_hash(&[0xff; 32]),
+            "77777 77777\n77777 77777"
+        );
+    }
+
+    #[test]
+    fn handshakes_reuse_only_the_static_key() {
+        let mut noise = NoiseState::new(None);
+        let (mut tampered_host, first) = noise.start_handshake().unwrap();
+        let static_key = noise.data().app_static_privkey.unwrap();
+        let (mut host, fresh_first) = noise.start_handshake().unwrap();
+        assert_eq!(noise.data().app_static_privkey, Some(static_key));
+        assert_ne!(first, fresh_first);
+
+        let new_device = || {
+            HandshakeState::new(
+                noise_protocol::patterns::noise_xx(),
+                false,
+                b"Noise_XX_25519_ChaChaPoly_SHA256",
+                Some(Sensitive::from_slice(&[3; 32])),
+                Some(Sensitive::from_slice(&[4; 32])),
+                None,
+                None,
+            )
+        };
+        let mut device = new_device();
+        device.read_message_vec(&first).unwrap();
+        let mut tampered = device.write_message_vec(b"").unwrap();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            NoiseState::handshake_read_write(&mut tampered_host, &tampered),
+            Err(BitBoxError::Noise("read handshake"))
+        ));
+
+        let mut device = new_device();
+        device.read_message_vec(&fresh_first).unwrap();
+        let reply = device.write_message_vec(b"").unwrap();
+        let last = NoiseState::handshake_read_write(&mut host, &reply).unwrap();
+        device.read_message_vec(&last).unwrap();
+        assert!(matches!(
+            NoiseState::handshake_finalize(&mut host, &[]),
+            Err(BitBoxError::Noise("finalize handshake"))
+        ));
+        let (verify, key) = NoiseState::handshake_finalize(&mut host, &[1]).unwrap();
+        assert!(verify);
+        noise.confirm_pairing(&key).unwrap();
+        noise.finalize(host, None).unwrap();
+        assert!(noise.is_paired());
+        assert!(noise.data().contains_device_static_pubkey(&key));
+        assert_eq!(noise.data().app_static_privkey, Some(static_key));
+
+        let (mut device_recv, mut device_send) = device.get_ciphers();
+        assert_eq!(
+            device_recv
+                .decrypt_vec(&noise.encrypt(b"request").unwrap())
+                .unwrap(),
+            b"request"
+        );
+        assert_eq!(
+            noise.decrypt(&device_send.encrypt_vec(b"reply")).unwrap(),
+            b"reply"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -3,8 +3,9 @@ use bitcoin::bip32::{ChildNumber, DerivationPath};
 
 use crate::bitbox::error::{BitBoxDeviceError, BitBoxError};
 use crate::bitbox::policy;
-use crate::bitbox::proto as pb;
-use crate::bitbox::{BitBoxCommand, BitBoxResponse, BitBoxTransmit, ManagementContext};
+use crate::bitbox::{
+    BitBoxCommand, BitBoxResponse, BitBoxTransmit, ManagementContext, SingleSigType,
+};
 use crate::common::{
     Command, DeviceBackup, DeviceCode, DeviceContext, DisplayAddress, Error, ErrorKind, Info,
     Recipient, Response, Transmit, WalletRegistration,
@@ -141,27 +142,23 @@ impl TryFrom<Command> for BitBoxCommand {
     }
 }
 
-fn simple_type_from_path(path: &DerivationPath) -> pb::btc_script_config::SimpleType {
-    use pb::btc_script_config::SimpleType;
-
+fn simple_type_from_path(path: &DerivationPath) -> SingleSigType {
     match path.into_iter().next() {
-        Some(ChildNumber::Hardened { index: 49 }) => SimpleType::P2wpkhP2sh,
-        Some(ChildNumber::Hardened { index: 86 }) => SimpleType::P2tr,
-        _ => SimpleType::P2wpkh,
+        Some(ChildNumber::Hardened { index: 49 }) => SingleSigType::P2wpkhP2sh,
+        Some(ChildNumber::Hardened { index: 86 }) => SingleSigType::P2tr,
+        _ => SingleSigType::P2wpkh,
     }
 }
 
 fn simple_type_from_address_format(
     path: &DerivationPath,
     address_format: Option<AddressType>,
-) -> Result<pb::btc_script_config::SimpleType, BitBoxError> {
-    use pb::btc_script_config::SimpleType;
-
+) -> Result<SingleSigType, BitBoxError> {
     match address_format {
         None => Ok(simple_type_from_path(path)),
-        Some(AddressType::P2sh) => Ok(SimpleType::P2wpkhP2sh),
-        Some(AddressType::P2wpkh) => Ok(SimpleType::P2wpkh),
-        Some(AddressType::P2tr) => Ok(SimpleType::P2tr),
+        Some(AddressType::P2sh) => Ok(SingleSigType::P2wpkhP2sh),
+        Some(AddressType::P2wpkh) => Ok(SingleSigType::P2wpkh),
+        Some(AddressType::P2tr) => Ok(SingleSigType::P2tr),
         Some(AddressType::P2pkh | AddressType::P2wsh) | Some(_) => Err(
             BitBoxError::UnsupportedDisplayAddress("BitBox does not support this address format"),
         ),
@@ -272,41 +269,37 @@ mod tests {
     use crate::bitbox::{SetupEntropy, SetupMode};
     use crate::common::{ErrorKind, RestoreOptions, SetupOptions};
 
-    fn simple(path: &str) -> pb::btc_script_config::SimpleType {
+    fn simple(path: &str) -> SingleSigType {
         simple_type_from_path(&DerivationPath::from_str(path).unwrap())
     }
 
     #[test]
     fn simple_type_matches_purpose() {
-        use pb::btc_script_config::SimpleType;
-
-        assert_eq!(simple("m/84'/0'/0'/0/0"), SimpleType::P2wpkh);
-        assert_eq!(simple("m/49'/0'/0'/0/0"), SimpleType::P2wpkhP2sh);
-        assert_eq!(simple("m/86'/0'/0'/0/0"), SimpleType::P2tr);
-        assert_eq!(simple("m/44'/0'/0'/0/0"), SimpleType::P2wpkh);
+        assert_eq!(simple("m/84'/0'/0'/0/0"), SingleSigType::P2wpkh);
+        assert_eq!(simple("m/49'/0'/0'/0/0"), SingleSigType::P2wpkhP2sh);
+        assert_eq!(simple("m/86'/0'/0'/0/0"), SingleSigType::P2tr);
+        assert_eq!(simple("m/44'/0'/0'/0/0"), SingleSigType::P2wpkh);
     }
 
     #[test]
     fn display_path_address_format_selects_simple_type() {
-        use pb::btc_script_config::SimpleType;
-
         let path = DerivationPath::from_str("m/49'/0'/0'/0/0").unwrap();
 
         assert_eq!(
             simple_type_from_address_format(&path, Some(AddressType::P2sh)).unwrap(),
-            SimpleType::P2wpkhP2sh
+            SingleSigType::P2wpkhP2sh
         );
         assert_eq!(
             simple_type_from_address_format(&path, Some(AddressType::P2wpkh)).unwrap(),
-            SimpleType::P2wpkh
+            SingleSigType::P2wpkh
         );
         assert_eq!(
             simple_type_from_address_format(&path, Some(AddressType::P2tr)).unwrap(),
-            SimpleType::P2tr
+            SingleSigType::P2tr
         );
         assert_eq!(
             simple_type_from_address_format(&path, None).unwrap(),
-            SimpleType::P2wpkhP2sh
+            SingleSigType::P2wpkhP2sh
         );
         assert!(matches!(
             simple_type_from_address_format(&path, Some(AddressType::P2pkh)),

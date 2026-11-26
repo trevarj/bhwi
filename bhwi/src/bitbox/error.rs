@@ -200,14 +200,17 @@ impl BitBoxError {
     }
 }
 
-impl From<prost::DecodeError> for BitBoxError {
-    fn from(e: prost::DecodeError) -> Self {
-        BitBoxError::ProtobufDecode(e.to_string())
-    }
-}
-
-impl From<prost::EncodeError> for BitBoxError {
-    fn from(e: prost::EncodeError) -> Self {
-        BitBoxError::ProtobufEncode(e.to_string())
+pub(super) fn from_vendor(error: bitbox_api::error::Error) -> BitBoxError {
+    use bitbox_api::error::Error;
+    match error {
+        Error::Version(requirement) => BitBoxError::Version(requirement),
+        Error::Psbt(error @ bitbox_api::btc::PsbtError::SignError(_)) => {
+            BitBoxError::Psbt(error.to_string())
+        }
+        Error::Psbt(error) => BitBoxError::BtcSign(error.to_string()),
+        Error::BtcSign(message) => BitBoxError::BtcSign(message),
+        Error::AntiKlepto(error) => BitBoxError::AntiKlepto(error.to_string()),
+        Error::InvalidSignature => BitBoxError::InvalidSignature,
+        _ => BitBoxError::UnexpectedResponse,
     }
 }

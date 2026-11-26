@@ -215,6 +215,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
 
 [[package]]
+name = "base32"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "022dfe9eb35f19ebbcb51e0b40a5ab759f46ad60cadf7297e0bd085afb50e076"
+
+[[package]]
 name = "base58ck"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -260,19 +266,17 @@ version = "0.1.1"
 dependencies = [
  "aes",
  "base64ct",
+ "bitbox-api",
  "bitcoin",
- "byteorder",
  "ctr",
- "either",
  "getrandom 0.2.16",
  "hex",
- "itertools",
  "k256",
  "log",
  "miniscript",
  "noise-protocol",
  "noise-rust-crypto",
- "prost",
+ "prost 0.13.5",
  "semver",
  "serde",
  "serde_bytes",
@@ -290,6 +294,7 @@ version = "0.1.1"
 dependencies = [
  "async-trait",
  "bhwi",
+ "bitbox-api",
  "byteorder",
  "futures",
  "rand_core 0.6.4",
@@ -343,7 +348,10 @@ dependencies = [
  "async-trait",
  "bhwi",
  "bhwi-async",
+ "bitbox-api",
  "bitcoin",
+ "noise-protocol",
+ "noise-rust-crypto",
  "tokio",
 ]
 
@@ -403,7 +411,7 @@ dependencies = [
  "capnp-rpc",
  "futures",
  "miniscript",
- "prost",
+ "prost 0.13.5",
  "tokio",
  "tokio-util",
 ]
@@ -432,7 +440,7 @@ dependencies = [
  "bhwi",
  "bhwi-async",
  "bhwi-async-transport",
- "prost",
+ "prost 0.13.5",
  "tokio",
 ]
 
@@ -516,6 +524,20 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "bitbox-api"
+version = "0.13.1"
+source = "git+https://github.com/trevarj/bitbox-api-rs?rev=ac450446c1572cfcb31493135615ba61231dae15#ac450446c1572cfcb31493135615ba61231dae15"
+dependencies = [
+ "base32",
+ "bitcoin",
+ "byteorder",
+ "noise-protocol",
+ "prost 0.14.6",
+ "semver",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2104,7 +2126,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
 dependencies = [
  "bytes",
- "prost-derive",
+ "prost-derive 0.13.5",
+]
+
+[[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive 0.14.6",
 ]
 
 [[package]]
@@ -2112,6 +2144,19 @@ name = "prost-derive"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
+dependencies = [
+ "anyhow",
+ "itertools",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
  "itertools",

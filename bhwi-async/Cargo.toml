@@ -11,7 +11,7 @@ description = "Async HWI trait over the bhwi sans-IO Bitcoin hardware wallet int
 
 [features]
 default = ["bitbox", "coldcard", "jade", "keepkey", "ledger", "specter", "trezor", "host-entropy"]
-bitbox = ["bhwi/bitbox"]
+bitbox = ["bhwi/bitbox", "dep:bitbox-api"]
 coldcard = ["bhwi/coldcard"]
 jade = ["bhwi/jade", "serde_cbor"]
 keepkey = ["bhwi/keepkey"]
@@ -23,6 +23,7 @@ host-entropy = ["dep:rand_core"]
 [dependencies]
 async-trait.workspace = true
 bhwi.workspace = true
+bitbox-api = { workspace = true, optional = true }
 rand_core = { workspace = true, features = ["getrandom"], optional = true }
 serde_cbor = { workspace = true, optional = true }
 thiserror.workspace = true

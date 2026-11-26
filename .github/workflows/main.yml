@@ -15,6 +15,14 @@ jobs:
       - name: Check flake npmDepsHash matches website/package-lock.json
         run: nix build .#npm-deps-check
 
+  bitbox_vendor_compat:
+    name: BitBox vendor compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p bhwi-e2e-bitbox --test vendor_compat
+
   linter:
     runs-on: ubuntu-latest
     steps:

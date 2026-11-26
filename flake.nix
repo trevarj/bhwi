@@ -188,6 +188,7 @@
         };
         cargoLock = {
           lockFile = ./Cargo.lock;
+          outputHashes."bitbox-api-0.13.1" = "sha256-Ha8BSOKVx4xsdtsNA9X2Zu+hW0an53xn1dqqPAuOKI4=";
         };
         bhwi-wasm-pkg = rustPlatformWasm.buildRustPackage {
           name = "bhwi-wasm-pkg";
