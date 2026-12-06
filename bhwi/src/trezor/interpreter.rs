@@ -1,7 +1,6 @@
 //! Trezor command interpretation and passphrase session options.
 
 use core::marker::PhantomData;
-use core::str::FromStr;
 
 use bitcoin::address::AddressType;
 use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, Xpub};
@@ -13,9 +12,13 @@ use crate::Interpreter;
 use crate::common::{HostRequest, PinMatrixRequestKind};
 use crate::miniscript::descriptor::{DescriptorPublicKey, SinglePubKey, Wildcard};
 use crate::passphrase::HostPassphrase;
-use crate::trezor::api::{self, MessageType};
-use crate::trezor::error::TrezorError;
-use crate::trezor::proto::{bitcoin as btc, common as pb, management as mgmt};
+use crate::trezor::{TrezorError, TrezorInputScriptType};
+use protobuf::{CodedInputStream, Message, MessageField};
+use trezor_client::flows::sign_tx::{
+    ack_transaction_input, ack_transaction_meta, ack_transaction_output,
+};
+use trezor_client::protos::{self, InputScriptType, MessageType, OutputScriptType};
+use trezor_client::{TrezorMessage, protocol, requests, responses};
 use zeroize::Zeroize;
 
 /// A Trezor command using the session's selected network.
@@ -43,7 +46,7 @@ pub enum TrezorCommand {
         /// Whether to display the address on the device.
         display: bool,
         /// Script type selected for the address.
-        script_type: btc::InputScriptType,
+        script_type: TrezorInputScriptType,
     },
     /// Displays a concrete multisig address.
     GetMultisigAddress(
@@ -102,7 +105,7 @@ pub(crate) enum EngineCommand {
     GetAddress {
         address_n: Vec<u32>,
         display: bool,
-        script_type: btc::InputScriptType,
+        script_type: TrezorInputScriptType,
     },
     GetMultisigAddress(TrezorMultisigAddress),
     SignMessage {
@@ -306,8 +309,8 @@ pub(crate) struct RestoreCtx {
 }
 
 struct MultisigCtx {
-    multisig: btc::MultisigRedeemScriptType,
-    script_type: btc::InputScriptType,
+    multisig: protos::MultisigRedeemScriptType,
+    script_type: InputScriptType,
     paths: Vec<Vec<u32>>,
     next: usize,
 }
@@ -359,11 +362,15 @@ pub(crate) trait Profile {
     fn get_public_key(
         address_n: Vec<u32>,
         show_display: bool,
-        script_type: btc::InputScriptType,
+        script_type: InputScriptType,
         coin_name: String,
-    ) -> Vec<u8>;
-    fn sign_message(address_n: Vec<u32>, message: Vec<u8>, coin_name: String) -> Vec<u8>;
-    fn passphrase_ack(on_device: bool, passphrase: &str) -> Vec<u8>;
+    ) -> Result<Vec<u8>, TrezorError>;
+    fn sign_message(
+        address_n: Vec<u32>,
+        message: Vec<u8>,
+        coin_name: String,
+    ) -> Result<Vec<u8>, TrezorError>;
+    fn passphrase_ack(on_device: bool, passphrase: &str) -> Result<Vec<u8>, TrezorError>;
 
     fn passphrase_too_long(passphrase: &HostPassphrase) -> bool {
         passphrase.byte_len() > Self::MAX_PASSPHRASE_BYTES
@@ -374,7 +381,7 @@ pub(crate) trait Profile {
         context: RestoreCtx,
     ) -> Result<Vec<u8>, TrezorError>;
     fn locked_message() -> &'static str;
-    fn pin_failure_needs_features(_failure: &pb::Failure) -> bool {
+    fn pin_failure_needs_features(_failure: &protos::Failure) -> bool {
         true
     }
 
@@ -411,36 +418,51 @@ impl Profile for TrezorProfile {
     // len(passphrase.encode()) against the same 50.
     const MAX_PASSPHRASE_BYTES: usize = 50;
     const KEY_MISMATCH_FAILURES: &'static [i32] =
-        &[pb::failure::FailureType::FailureDataError as i32];
+        &[protos::failure::FailureType::Failure_DataError as i32];
 
     fn coin_name(network: Network) -> String {
         coin_name(network)
     }
 
     fn decode_features(payload: &[u8]) -> Result<DeviceFeatures, TrezorError> {
-        let features: mgmt::Features = api::decode(payload)?;
+        let features: protos::Features = decode(payload)?;
         Ok(trezor_device_features(features))
     }
 
     fn get_public_key(
         address_n: Vec<u32>,
         show_display: bool,
-        script_type: btc::InputScriptType,
+        script_type: InputScriptType,
         coin_name: String,
-    ) -> Vec<u8> {
-        api::get_public_key(address_n, show_display, script_type, coin_name)
+    ) -> Result<Vec<u8>, TrezorError> {
+        encode(&requests::get_public_key(
+            address_n,
+            coin_name,
+            show_display,
+            Some(script_type),
+            Some(true),
+        ))
     }
 
-    fn sign_message(address_n: Vec<u32>, message: Vec<u8>, coin_name: String) -> Vec<u8> {
-        api::sign_message(address_n, message, coin_name)
+    fn sign_message(
+        address_n: Vec<u32>,
+        message: Vec<u8>,
+        coin_name: String,
+    ) -> Result<Vec<u8>, TrezorError> {
+        encode(&requests::sign_message(
+            address_n,
+            message,
+            coin_name,
+            InputScriptType::SPENDADDRESS,
+            Some(false),
+        ))
     }
 
-    fn passphrase_ack(on_device: bool, passphrase: &str) -> Vec<u8> {
-        if on_device {
-            api::passphrase_ack_on_device()
-        } else {
-            api::passphrase_ack_from_host(passphrase)
-        }
+    fn passphrase_ack(on_device: bool, passphrase: &str) -> Result<Vec<u8>, TrezorError> {
+        encode(&requests::passphrase_ack(
+            (!on_device).then(|| passphrase.to_owned()),
+            Some(on_device),
+        ))
     }
 
     fn reset_device(features: &DeviceFeatures, context: SetupCtx) -> Result<Vec<u8>, TrezorError> {
@@ -449,15 +471,15 @@ impl Profile for TrezorProfile {
                 "Trezor One setup needs host PIN entry, which is not supported in this build",
             ));
         }
-        let strength = if features.model.as_deref() == Some("1") {
-            256
-        } else {
-            128
-        };
-        Ok(api::reset_device(
-            strength,
+        encode(&requests::reset_device(
+            128,
             context.passphrase_protection,
+            true,
             context.label,
+            false,
+            false,
+            Some(0),
+            Some(protos::BackupType::Bip39),
         ))
     }
 
@@ -470,11 +492,15 @@ impl Profile for TrezorProfile {
                 "Trezor One restore needs host word entry, which is not supported in this build",
             ));
         }
-        Ok(api::recovery_device(
+        encode(&requests::recovery_device(
             context.word_count,
             context.passphrase_protection,
+            true,
             context.label,
-            context.u2f_counter,
+            Some(context.u2f_counter),
+            None,
+            None,
+            None,
         ))
     }
 
@@ -537,19 +563,19 @@ impl<P: Profile> Engine<P> {
                     self.network = network;
                 }
                 self.state = State::AwaitFeatures;
-                api::initialize()
+                encode(&requests::initialize(None))
             }
             EngineCommand::GetFeatures => {
                 self.state = State::AwaitFeatures;
-                api::get_features()
+                encode(&protos::GetFeatures::new())
             }
             EngineCommand::GetMasterFingerprint => {
                 self.state = State::AwaitPublicKey(PublicKeyKind::Fingerprint);
-                P::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
+                P::get_public_key(Vec::new(), false, InputScriptType::SPENDADDRESS, coin)
             }
             EngineCommand::GetXpub { address_n, display } => {
                 self.state = State::AwaitPublicKey(PublicKeyKind::Xpub);
-                P::get_public_key(address_n, display, btc::InputScriptType::Spendwitness, coin)
+                P::get_public_key(address_n, display, InputScriptType::SPENDWITNESS, coin)
             }
             EngineCommand::GetAddress {
                 address_n,
@@ -557,25 +583,31 @@ impl<P: Profile> Engine<P> {
                 script_type,
             } => {
                 self.state = State::AwaitAddress;
-                api::get_address(address_n, display, script_type, coin, None)
+                encode(&requests::get_address(
+                    address_n,
+                    coin,
+                    display,
+                    proto_script_type(script_type),
+                    None,
+                ))
             }
             EngineCommand::GetMultisigAddress(address) => {
                 let script_type = multisig_script_type(address.address_type);
                 let (multisig, paths) = multisig_script(&address)?;
-                let bytes = api::get_address(
+                let bytes = encode(&requests::get_address(
                     paths[0].clone(),
+                    coin,
                     true,
                     script_type,
-                    coin,
                     Some(multisig.clone()),
-                );
+                ))?;
                 self.state = State::AwaitMultisigAddress(Box::new(MultisigCtx {
                     multisig,
                     script_type,
                     paths,
                     next: 1,
                 }));
-                bytes
+                Ok(bytes)
             }
             EngineCommand::SignMessage { address_n, message } => {
                 self.state = State::AwaitMessageSignature;
@@ -583,20 +615,20 @@ impl<P: Profile> Engine<P> {
             }
             EngineCommand::Wipe => {
                 self.state = State::AwaitSuccess;
-                api::wipe_device()
+                encode(&protos::WipeDevice::new())
             }
             EngineCommand::TogglePassphrase => {
                 self.state = State::AwaitPassphraseSetting;
-                api::get_features()
+                encode(&protos::GetFeatures::new())
             }
             EngineCommand::PromptPin => {
                 self.state = State::AwaitPinPromptFeatures;
-                api::initialize()
+                encode(&requests::initialize(None))
             }
             EngineCommand::SendPin(pin) => {
                 self.on_device_passphrase = false;
                 self.state = State::AwaitPinResult;
-                api::pin_matrix_ack(pin.as_str())
+                encode(&requests::pin_matrix_ack(pin.as_str().to_owned()))
             }
             EngineCommand::Setup {
                 label,
@@ -607,7 +639,7 @@ impl<P: Profile> Engine<P> {
                     passphrase_protection: self.wants_passphrase_protection(),
                     host_entropy,
                 }));
-                api::get_features()
+                encode(&protos::GetFeatures::new())
             }
             EngineCommand::Restore {
                 label,
@@ -620,13 +652,13 @@ impl<P: Profile> Engine<P> {
                     word_count,
                     u2f_counter,
                 }));
-                api::get_features()
+                encode(&protos::GetFeatures::new())
             }
             EngineCommand::SignTx(psbt) => {
                 self.state = State::AwaitSignKey(psbt);
-                P::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
+                P::get_public_key(Vec::new(), false, InputScriptType::SPENDADDRESS, coin)
             }
-        };
+        }?;
         Ok(EngineTransmit::Device(bytes))
     }
 
@@ -641,7 +673,8 @@ impl<P: Profile> Engine<P> {
             return self.consume_host_response(data);
         }
 
-        let (msg_type, payload) = api::parse_frame(&data)?;
+        let (msg_type, payload) =
+            protocol::parse_frame(&data).map_err(|_| TrezorError::MalformedFrame)?;
 
         if matches!(self.state, State::New | State::Finished(_)) {
             return Err(TrezorError::UnexpectedMessage(
@@ -655,14 +688,18 @@ impl<P: Profile> Engine<P> {
         if matches!(self.state, State::AwaitLockedCancel) {
             return Err(TrezorError::Locked(P::locked_message()));
         }
-        if msg_type == MessageType::ButtonRequest as u16 {
-            return Ok(Some(EngineTransmit::Device(api::button_ack())));
+        if msg_type == MessageType::MessageType_ButtonRequest as u16 {
+            return Ok(Some(EngineTransmit::Device(encode(
+                &protos::ButtonAck::new(),
+            )?)));
         }
-        if msg_type == MessageType::PassphraseRequest as u16 {
+        if msg_type == MessageType::MessageType_PassphraseRequest as u16 {
             let on_device = self.on_device_passphrase && P::DEFAULT_ON_DEVICE_PASSPHRASE;
             if !on_device && self.passphrase.as_ref().is_some_and(P::passphrase_too_long) {
                 self.state = State::AwaitPassphraseCancel;
-                return Ok(Some(EngineTransmit::Device(api::cancel())));
+                return Ok(Some(EngineTransmit::Device(
+                    encode(&protos::Cancel::new())?,
+                )));
             }
             let passphrase = self
                 .passphrase
@@ -670,10 +707,12 @@ impl<P: Profile> Engine<P> {
                 .map_or("", crate::passphrase::HostPassphrase::as_str);
             return Ok(Some(EngineTransmit::Device(P::passphrase_ack(
                 on_device, passphrase,
-            ))));
+            )?)));
         }
-        if msg_type == MessageType::Failure as u16 && !matches!(self.state, State::AwaitPinResult) {
-            let failure: pb::Failure = api::decode(&payload)?;
+        if msg_type == MessageType::MessageType_Failure as u16
+            && !matches!(self.state, State::AwaitPinResult)
+        {
+            let failure: protos::Failure = decode(payload)?;
             let error = failure_error(failure);
             let key_mismatch = matches!(
                 &error,
@@ -685,21 +724,21 @@ impl<P: Profile> Engine<P> {
             if let State::AwaitMultisigAddress(ctx) = &mut self.state
                 && ctx.next < ctx.paths.len()
             {
-                let bytes = api::get_address(
+                let bytes = encode(&requests::get_address(
                     ctx.paths[ctx.next].clone(),
+                    P::coin_name(self.network),
                     true,
                     ctx.script_type,
-                    P::coin_name(self.network),
                     Some(ctx.multisig.clone()),
-                );
+                ))?;
                 ctx.next += 1;
                 return Ok(Some(EngineTransmit::Device(bytes)));
             }
             return Err(error);
         }
-        if msg_type == MessageType::PinMatrixRequest as u16 {
-            let request: pb::PinMatrixRequest = api::decode(&payload)?;
-            let kind = pin_request_kind(request.r#type);
+        if msg_type == MessageType::MessageType_PinMatrixRequest as u16 {
+            let request: protos::PinMatrixRequest = decode(payload)?;
+            let kind = pin_request_kind(request.type_.map(|kind| kind.value()));
             if matches!(self.state, State::AwaitPinMatrix) {
                 // promptpin deliberately leaves the device waiting for sendpin.
             } else if P::TOGGLE_PENDING_PIN
@@ -719,11 +758,13 @@ impl<P: Profile> Engine<P> {
                 return Ok(Some(EngineTransmit::Host(HostRequest::PinMatrix { kind })));
             } else {
                 self.state = State::AwaitLockedCancel;
-                return Ok(Some(EngineTransmit::Device(api::cancel())));
+                return Ok(Some(EngineTransmit::Device(
+                    encode(&protos::Cancel::new())?,
+                )));
             }
         }
         if P::CHARACTER_CIPHER && msg_type == 80 && matches!(self.state, State::AwaitRecovery) {
-            let request = P::decode_character_request(&payload)?;
+            let request = P::decode_character_request(payload)?;
             let resume = core::mem::replace(&mut self.state, State::New);
             self.state = State::AwaitRecoveryCharacter(Box::new(resume));
             return Ok(Some(EngineTransmit::Host(request)));
@@ -731,26 +772,26 @@ impl<P: Profile> Engine<P> {
 
         let response = match &self.state {
             State::AwaitFeatures => {
-                let features = expect_features::<P>(msg_type, &payload, "reading features")?;
+                let features = expect_features::<P>(msg_type, payload, "reading features")?;
                 TrezorResponse::Info(device_info(features, self.network))
             }
             State::AwaitPublicKey(kind) => {
-                let pubkey: btc::PublicKey = expect(
+                let pubkey: protos::PublicKey = expect(
                     msg_type,
-                    MessageType::PublicKey,
-                    &payload,
+                    MessageType::MessageType_PublicKey,
+                    payload,
                     "reading public key",
                 )?;
                 match kind {
                     PublicKeyKind::Fingerprint => {
                         let fingerprint = match pubkey.root_fingerprint {
                             Some(fingerprint) => Fingerprint::from(fingerprint.to_be_bytes()),
-                            None => parse_xpub(&pubkey.xpub)?.fingerprint(),
+                            None => parse_xpub(&pubkey)?.fingerprint(),
                         };
                         TrezorResponse::MasterFingerprint(fingerprint)
                     }
                     PublicKeyKind::Xpub => {
-                        let xpub = parse_xpub(&pubkey.xpub)?;
+                        let xpub = parse_xpub(&pubkey)?;
                         if xpub.network != NetworkKind::from(self.network) {
                             return Err(TrezorError::NetworkMismatch);
                         }
@@ -758,25 +799,24 @@ impl<P: Profile> Engine<P> {
                     }
                 }
             }
-            State::AwaitAddress => {
-                let address: btc::Address =
-                    expect(msg_type, MessageType::Address, &payload, "reading address")?;
-                TrezorResponse::Address(address.address)
-            }
-            State::AwaitMultisigAddress(_) => {
-                let address: btc::Address =
-                    expect(msg_type, MessageType::Address, &payload, "reading address")?;
-                TrezorResponse::Address(address.address)
+            State::AwaitAddress | State::AwaitMultisigAddress(_) => {
+                let address: protos::Address = expect(
+                    msg_type,
+                    MessageType::MessageType_Address,
+                    payload,
+                    "reading address",
+                )?;
+                TrezorResponse::Address(address.address.unwrap_or_default())
             }
             State::AwaitMessageSignature => {
-                let signed: btc::MessageSignature = expect(
+                let signed: protos::MessageSignature = expect(
                     msg_type,
-                    MessageType::MessageSignature,
-                    &payload,
+                    MessageType::MessageType_MessageSignature,
+                    payload,
                     "reading message signature",
                 )?;
                 let (header, compact) = signed
-                    .signature
+                    .signature()
                     .split_first()
                     .ok_or(TrezorError::InvalidInput("empty message signature".into()))?;
                 let signature = bitcoin::secp256k1::ecdsa::Signature::from_compact(compact)
@@ -790,7 +830,7 @@ impl<P: Profile> Engine<P> {
                     unreachable!("state checked above")
                 };
                 let features =
-                    expect_features::<P>(msg_type, &payload, "reading features before setup")?;
+                    expect_features::<P>(msg_type, payload, "reading features before setup")?;
                 if features.initialized.unwrap_or(false) {
                     return Err(TrezorError::AlreadyInitialized);
                 }
@@ -806,7 +846,7 @@ impl<P: Profile> Engine<P> {
                     unreachable!("state checked above")
                 };
                 let features =
-                    expect_features::<P>(msg_type, &payload, "reading features before restore")?;
+                    expect_features::<P>(msg_type, payload, "reading features before restore")?;
                 if features.initialized.unwrap_or(false) {
                     return Err(TrezorError::AlreadyInitialized);
                 }
@@ -820,44 +860,53 @@ impl<P: Profile> Engine<P> {
             }
             State::AwaitEntropyRequest(host_entropy) => {
                 let entropy = *host_entropy;
-                let _: mgmt::EntropyRequest = expect(
+                let _: protos::EntropyRequest = expect(
                     msg_type,
-                    MessageType::EntropyRequest,
-                    &payload,
+                    MessageType::MessageType_EntropyRequest,
+                    payload,
                     "reading entropy request",
                 )?;
                 self.state = State::AwaitSuccess;
-                return Ok(Some(EngineTransmit::Device(api::entropy_ack(&entropy))));
+                let ack = requests::entropy_ack(entropy.to_vec())
+                    .map_err(|err| TrezorError::Encode(err.to_string()))?;
+                return Ok(Some(EngineTransmit::Device(encode(&ack)?)));
             }
             State::AwaitPassphraseSetting => {
                 let features =
-                    expect_features::<P>(msg_type, &payload, "reading passphrase setting")?;
+                    expect_features::<P>(msg_type, payload, "reading passphrase setting")?;
                 self.state = State::AwaitToggleSuccess;
-                return Ok(Some(EngineTransmit::Device(api::apply_settings(
-                    !features.passphrase_protection,
-                ))));
+                return Ok(Some(EngineTransmit::Device(encode(
+                    &requests::apply_settings(
+                        None,
+                        Some(!features.passphrase_protection),
+                        None,
+                        None,
+                    ),
+                )?)));
             }
             State::AwaitPinPromptFeatures => {
                 let features =
-                    expect_features::<P>(msg_type, &payload, "reading features before PIN entry")?;
+                    expect_features::<P>(msg_type, payload, "reading features before PIN entry")?;
                 check_device_pin_needed(&features)?;
                 self.state = State::AwaitPinMatrix;
                 return Ok(Some(EngineTransmit::Device(P::get_public_key(
                     PIN_PROMPT_PATH.to_vec(),
                     false,
-                    btc::InputScriptType::Spendaddress,
+                    InputScriptType::SPENDADDRESS,
                     P::coin_name(self.network),
-                ))));
+                )?)));
             }
             State::AwaitPinMatrix => TrezorResponse::DeviceAction(true),
             State::AwaitPinResult => {
-                if msg_type == MessageType::Failure as u16 {
-                    let failure: pb::Failure = api::decode(&payload)?;
+                if msg_type == MessageType::MessageType_Failure as u16 {
+                    let failure: protos::Failure = decode(payload)?;
                     let needs_features = P::pin_failure_needs_features(&failure);
                     let error = failure_error(failure);
                     if needs_features && !matches!(error, TrezorError::ActionCancelled(..)) {
                         self.state = State::AwaitPinFailureFeatures(Box::new(error));
-                        return Ok(Some(EngineTransmit::Device(api::get_features())));
+                        return Ok(Some(EngineTransmit::Device(encode(
+                            &protos::GetFeatures::new(),
+                        )?)));
                     }
                     return Err(error);
                 } else {
@@ -872,17 +921,17 @@ impl<P: Profile> Engine<P> {
                 };
                 let features = expect_features::<P>(
                     msg_type,
-                    &payload,
+                    payload,
                     "reading features after a rejected PIN",
                 )?;
                 check_device_pin_needed(&features)?;
                 return Err(*rejected);
             }
             State::AwaitSuccess | State::AwaitToggleSuccess | State::AwaitRecovery => {
-                let _: pb::Success = expect(
+                let _: protos::Success = expect(
                     msg_type,
-                    MessageType::Success,
-                    &payload,
+                    MessageType::MessageType_Success,
+                    payload,
                     "reading device action result",
                 )?;
                 TrezorResponse::DeviceAction(true)
@@ -892,26 +941,20 @@ impl<P: Profile> Engine<P> {
                 else {
                     unreachable!("state checked above")
                 };
-                let pubkey: btc::PublicKey = expect(
+                let pubkey: protos::PublicKey = expect(
                     msg_type,
-                    MessageType::PublicKey,
-                    &payload,
+                    MessageType::MessageType_PublicKey,
+                    payload,
                     "reading master public key",
                 )?;
                 let master_fp = match pubkey.root_fingerprint {
                     Some(fingerprint) => Fingerprint::from(fingerprint.to_be_bytes()),
-                    None => parse_xpub(&pubkey.xpub)?.fingerprint(),
+                    None => parse_xpub(&pubkey)?.fingerprint(),
                 };
                 P::validate_psbt(&psbt, master_fp)?;
                 let tx = psbt.unsigned_tx.clone();
                 let coin = P::coin_name(self.network);
-                let bytes = api::sign_tx(
-                    tx.input.len() as u32,
-                    tx.output.len() as u32,
-                    tx.version.0 as u32,
-                    tx.lock_time.to_consensus_u32(),
-                    &coin,
-                );
+                let bytes = encode(&requests::sign_tx(&tx, coin.clone(), Some(false)))?;
                 self.state = State::AwaitTxRequest(Box::new(SignCtx {
                     psbt,
                     tx,
@@ -930,10 +973,10 @@ impl<P: Profile> Engine<P> {
                 else {
                     unreachable!("state checked above")
                 };
-                let request: btc::TxRequest = expect(
+                let request: protos::TxRequest = expect(
                     msg_type,
-                    MessageType::TxRequest,
-                    &payload,
+                    MessageType::MessageType_TxRequest,
+                    payload,
                     "signing transaction",
                 )?;
                 match drive_sign(&mut context, request)? {
@@ -973,7 +1016,8 @@ impl<P: Profile> Engine<P> {
                         if !positions.is_empty()
                             && positions.bytes().all(|byte| byte.is_ascii_digit()) =>
                     {
-                        Ok(Some(EngineTransmit::Device(api::pin_matrix_ack(positions))))
+                        encode(&requests::pin_matrix_ack(positions.to_owned()))
+                            .map(|bytes| Some(EngineTransmit::Device(bytes)))
                     }
                     _ => Err(TrezorError::InvalidInput(
                         "PIN positions must contain ASCII digits".into(),
@@ -1103,7 +1147,22 @@ fn check_device_pin_needed(features: &DeviceFeatures) -> Result<(), TrezorError>
     Ok(())
 }
 
-fn expect<M: prost::Message + Default>(
+fn encode<M: TrezorMessage>(message: &M) -> Result<Vec<u8>, TrezorError> {
+    protocol::encode_message(message).map_err(|err| TrezorError::Encode(err.to_string()))
+}
+
+fn decode<M: Message>(payload: &[u8]) -> Result<M, TrezorError> {
+    // The existing interpreter accepts omitted response fields and applies its own defaults.
+    let mut message = M::new();
+    let mut input = CodedInputStream::from_bytes(payload);
+    message
+        .merge_from(&mut input)
+        .and_then(|()| input.check_eof())
+        .map_err(|err| TrezorError::Decode(err.to_string()))?;
+    Ok(message)
+}
+
+fn expect<M: Message>(
     msg_type: u16,
     want: MessageType,
     payload: &[u8],
@@ -1112,7 +1171,7 @@ fn expect<M: prost::Message + Default>(
     if msg_type != want as u16 {
         return Err(TrezorError::UnexpectedMessage(msg_type, context));
     }
-    api::decode(payload)
+    decode(payload)
 }
 
 fn expect_features<P: Profile>(
@@ -1120,22 +1179,22 @@ fn expect_features<P: Profile>(
     payload: &[u8],
     context: &'static str,
 ) -> Result<DeviceFeatures, TrezorError> {
-    if msg_type != MessageType::Features as u16 {
+    if msg_type != MessageType::MessageType_Features as u16 {
         return Err(TrezorError::UnexpectedMessage(msg_type, context));
     }
     P::decode_features(payload)
 }
 
 fn pin_request_kind(value: Option<i32>) -> PinMatrixRequestKind {
-    use pb::pin_matrix_request::PinMatrixRequestType;
+    use protos::pin_matrix_request::PinMatrixRequestType;
     match value {
-        Some(value) if value == PinMatrixRequestType::Current as i32 => {
+        Some(value) if value == PinMatrixRequestType::PinMatrixRequestType_Current as i32 => {
             PinMatrixRequestKind::Current
         }
-        Some(value) if value == PinMatrixRequestType::NewFirst as i32 => {
+        Some(value) if value == PinMatrixRequestType::PinMatrixRequestType_NewFirst as i32 => {
             PinMatrixRequestKind::NewFirst
         }
-        Some(value) if value == PinMatrixRequestType::NewSecond as i32 => {
+        Some(value) if value == PinMatrixRequestType::PinMatrixRequestType_NewSecond as i32 => {
             PinMatrixRequestKind::NewSecond
         }
         Some(value) => PinMatrixRequestKind::Unknown(value),
@@ -1143,10 +1202,10 @@ fn pin_request_kind(value: Option<i32>) -> PinMatrixRequestKind {
     }
 }
 
-fn failure_error(failure: pb::Failure) -> TrezorError {
-    let cancelled = pb::failure::FailureType::FailureActionCancelled as i32;
-    let pin_cancelled = pb::failure::FailureType::FailurePinCancelled as i32;
-    match failure.code {
+fn failure_error(failure: protos::Failure) -> TrezorError {
+    let cancelled = protos::failure::FailureType::Failure_ActionCancelled as i32;
+    let pin_cancelled = protos::failure::FailureType::Failure_PinCancelled as i32;
+    match failure.code.map(|code| code.value()) {
         Some(code) if code == cancelled || code == pin_cancelled => TrezorError::ActionCancelled(
             code,
             failure.message.filter(|message| !message.is_empty()),
@@ -1165,12 +1224,12 @@ fn failure_error(failure: pb::Failure) -> TrezorError {
     }
 }
 
-fn trezor_device_features(features: mgmt::Features) -> DeviceFeatures {
+fn trezor_device_features(features: protos::Features) -> DeviceFeatures {
     let on_device_passphrase_entry = on_device_passphrase_entry(&features);
     DeviceFeatures {
-        major_version: features.major_version,
-        minor_version: features.minor_version,
-        patch_version: features.patch_version,
+        major_version: features.major_version(),
+        minor_version: features.minor_version(),
+        patch_version: features.patch_version(),
         pin_protection: features.pin_protection.unwrap_or(false),
         passphrase_protection: features.passphrase_protection.unwrap_or(false),
         label: features.label,
@@ -1198,91 +1257,51 @@ fn device_info(features: DeviceFeatures, network: Network) -> TrezorDeviceInfo {
 }
 
 #[cfg(test)]
-fn features_info(features: mgmt::Features, network: Network) -> TrezorDeviceInfo {
+fn features_info(features: protos::Features, network: Network) -> TrezorDeviceInfo {
     device_info(trezor_device_features(features), network)
 }
 
-fn on_device_passphrase_entry(features: &mgmt::Features) -> bool {
+fn on_device_passphrase_entry(features: &protos::Features) -> bool {
     features
         .capabilities
-        .contains(&(mgmt::features::Capability::PassphraseEntry as i32))
+        .contains(&protos::features::Capability::Capability_PassphraseEntry.into())
 }
 
-type TxType = btc::tx_ack::TransactionType;
-type AckInput = btc::tx_ack::transaction_type::TxInputType;
-type AckOutput = btc::tx_ack::transaction_type::TxOutputType;
-type AckBinOutput = btc::tx_ack::transaction_type::TxOutputBinType;
+type TxType = protos::tx_ack::TransactionType;
+type AckInput = protos::tx_ack::transaction_type::TxInputType;
+type AckOutput = protos::tx_ack::transaction_type::TxOutputType;
 
-fn prev_hash_bytes(txid: bitcoin::Txid) -> Vec<u8> {
+fn prev_hash_bytes(txid: bitcoin::Txid) -> [u8; 32] {
     let mut bytes = txid.to_byte_array();
     bytes.reverse();
-    bytes.to_vec()
+    bytes
 }
 
-fn tx_meta(tx: &Transaction) -> TxType {
-    TxType {
-        version: Some(tx.version.0 as u32),
-        lock_time: Some(tx.lock_time.to_consensus_u32()),
-        inputs_cnt: Some(tx.input.len() as u32),
-        outputs_cnt: Some(tx.output.len() as u32),
-        ..Default::default()
-    }
-}
-
-fn prev_meta(tx: &Transaction) -> TxType {
-    tx_meta(tx)
-}
-
-fn prev_tx(ctx: &SignCtx, hash: &[u8]) -> Result<Transaction, TrezorError> {
+fn prev_tx<'a>(ctx: &'a SignCtx, hash: &[u8]) -> Result<&'a Transaction, TrezorError> {
+    let missing = || {
+        TrezorError::InvalidInput(
+            "psbt is missing the previous transaction the device asked for".into(),
+        )
+    };
+    let mut bytes: [u8; 32] = hash.try_into().map_err(|_| missing())?;
+    bytes.reverse();
+    let txid = bitcoin::Txid::from_byte_array(bytes);
     ctx.psbt
         .inputs
         .iter()
         .filter_map(|input| input.non_witness_utxo.as_ref())
-        .find(|tx| prev_hash_bytes(tx.compute_txid()) == hash)
-        .cloned()
-        .ok_or(TrezorError::InvalidInput(
-            "psbt is missing the previous transaction the device asked for".into(),
-        ))
+        .find(|tx| tx.compute_txid() == txid)
+        .ok_or_else(missing)
 }
 
-fn prev_input(tx: &Transaction, index: usize) -> Result<TxType, TrezorError> {
-    let input = tx.input.get(index).ok_or(TrezorError::InvalidInput(
-        "previous input out of range".into(),
-    ))?;
-    Ok(TxType {
-        inputs: vec![AckInput {
-            prev_hash: prev_hash_bytes(input.previous_output.txid),
-            prev_index: input.previous_output.vout,
-            script_sig: Some(input.script_sig.to_bytes()),
-            sequence: Some(input.sequence.to_consensus_u32()),
-            ..Default::default()
-        }],
+fn placeholder_hd_node(public_key: Vec<u8>) -> protos::HDNodeType {
+    protos::HDNodeType {
+        depth: Some(0),
+        fingerprint: Some(0),
+        child_num: Some(0),
+        chain_code: Some(vec![0; 32]),
+        public_key: Some(public_key),
         ..Default::default()
-    })
-}
-
-fn prev_output(tx: &Transaction, index: usize) -> Result<TxType, TrezorError> {
-    let output = tx.output.get(index).ok_or(TrezorError::InvalidInput(
-        "previous output out of range".into(),
-    ))?;
-    Ok(TxType {
-        bin_outputs: vec![AckBinOutput {
-            amount: output.value.to_sat(),
-            script_pubkey: output.script_pubkey.to_bytes(),
-            ..Default::default()
-        }],
-        ..Default::default()
-    })
-}
-
-fn placeholder_hd_node(public_key: Vec<u8>) -> pb::HdNodeType {
-    pb::HdNodeType {
-        depth: 0,
-        fingerprint: 0,
-        child_num: 0,
-        chain_code: vec![0; 32],
-        private_key: None,
-        public_key,
     }
 }
 
@@ -1293,7 +1312,7 @@ fn parse_multisig(
     script: &bitcoin::Script,
     derivations: &Bip32Derivations,
     xpubs: &std::collections::BTreeMap<Xpub, (Fingerprint, DerivationPath)>,
-) -> Option<btc::MultisigRedeemScriptType> {
+) -> Option<protos::MultisigRedeemScriptType> {
     let mut instructions = script.instructions();
     let threshold = match instructions.next()?.ok()? {
         bitcoin::script::Instruction::Op(op) => op.to_u8().checked_sub(0x50)?,
@@ -1333,18 +1352,19 @@ fn parse_multisig(
     let pubkeys = keys
         .into_iter()
         .map(|key| {
-            let node = multisig_node_from_xpubs(&key, derivations, xpubs)
-                .unwrap_or_else(|| (placeholder_hd_node(key.clone()), Vec::new()));
-            btc::multisig_redeem_script_type::HdNodePathType {
-                node: node.0,
-                address_n: node.1,
+            let (node, address_n) = multisig_node_from_xpubs(&key, derivations, xpubs)
+                .unwrap_or_else(|| (placeholder_hd_node(key), Vec::new()));
+            protos::multisig_redeem_script_type::HDNodePathType {
+                node: MessageField::some(node),
+                address_n,
+                ..Default::default()
             }
         })
         .collect::<Vec<_>>();
 
-    Some(btc::MultisigRedeemScriptType {
+    Some(protos::MultisigRedeemScriptType {
         signatures: vec![Vec::new(); pubkeys.len()],
-        m: u32::from(threshold),
+        m: Some(u32::from(threshold)),
         pubkeys,
         ..Default::default()
     })
@@ -1354,7 +1374,7 @@ fn multisig_node_from_xpubs(
     key: &[u8],
     derivations: &Bip32Derivations,
     xpubs: &std::collections::BTreeMap<Xpub, (Fingerprint, DerivationPath)>,
-) -> Option<(pb::HdNodeType, Vec<u32>)> {
+) -> Option<(protos::HDNodeType, Vec<u32>)> {
     let pubkey = bitcoin::secp256k1::PublicKey::from_slice(key).ok()?;
     let (fingerprint, path) = derivations.get(&pubkey)?;
     let path = path.to_u32_vec();
@@ -1375,31 +1395,31 @@ fn multisig_node_from_xpubs(
             return None;
         }
         Some((
-            pb::HdNodeType {
-                depth: u32::from(xpub.depth),
-                fingerprint: u32::from_be_bytes(xpub.parent_fingerprint.to_bytes()),
-                child_num: u32::from(xpub.child_number),
-                chain_code: xpub.chain_code.to_bytes().to_vec(),
-                private_key: None,
-                public_key: xpub.public_key.serialize().to_vec(),
+            protos::HDNodeType {
+                depth: Some(u32::from(xpub.depth)),
+                fingerprint: Some(u32::from_be_bytes(xpub.parent_fingerprint.to_bytes())),
+                child_num: Some(u32::from(xpub.child_number)),
+                chain_code: Some(xpub.chain_code.to_bytes().to_vec()),
+                public_key: Some(xpub.public_key.serialize().to_vec()),
+                ..Default::default()
             },
             path[origin.len()..].to_vec(),
         ))
     })
 }
 
-fn multisig_script_type(address_type: TrezorMultisigAddressType) -> btc::InputScriptType {
+fn multisig_script_type(address_type: TrezorMultisigAddressType) -> InputScriptType {
     match address_type {
-        TrezorMultisigAddressType::Legacy => btc::InputScriptType::Spendmultisig,
-        TrezorMultisigAddressType::ShWit => btc::InputScriptType::Spendp2shwitness,
-        TrezorMultisigAddressType::Wit => btc::InputScriptType::Spendwitness,
+        TrezorMultisigAddressType::Legacy => InputScriptType::SPENDMULTISIG,
+        TrezorMultisigAddressType::ShWit => InputScriptType::SPENDP2SHWITNESS,
+        TrezorMultisigAddressType::Wit => InputScriptType::SPENDWITNESS,
     }
 }
 
 struct MultisigKey {
     pubkey: Vec<u8>,
     path: Vec<u32>,
-    node: btc::multisig_redeem_script_type::HdNodePathType,
+    node: protos::multisig_redeem_script_type::HDNodePathType,
 }
 
 fn origin_path(origin: Option<&(Fingerprint, DerivationPath)>) -> Vec<u32> {
@@ -1408,7 +1428,7 @@ fn origin_path(origin: Option<&(Fingerprint, DerivationPath)>) -> Vec<u32> {
 
 fn multisig_script(
     address: &TrezorMultisigAddress,
-) -> Result<(btc::MultisigRedeemScriptType, Vec<Vec<u32>>), TrezorError> {
+) -> Result<(protos::MultisigRedeemScriptType, Vec<Vec<u32>>), TrezorError> {
     let secp = bitcoin::secp256k1::Secp256k1::verification_only();
     let mut keys = address
         .keys
@@ -1428,9 +1448,9 @@ fn multisig_script(
         keys.sort_by(|left, right| left.pubkey.cmp(&right.pubkey));
     }
     Ok((
-        btc::MultisigRedeemScriptType {
+        protos::MultisigRedeemScriptType {
             signatures: vec![Vec::new(); keys.len()],
-            m: u32::from(address.threshold),
+            m: Some(u32::from(address.threshold)),
             pubkeys: keys.into_iter().map(|key| key.node).collect(),
             ..Default::default()
         },
@@ -1458,16 +1478,19 @@ fn multisig_key(
             Ok(MultisigKey {
                 pubkey: derived.public_key.serialize().to_vec(),
                 path,
-                node: btc::multisig_redeem_script_type::HdNodePathType {
-                    node: pb::HdNodeType {
-                        depth: u32::from(key.xkey.depth),
-                        fingerprint: u32::from_be_bytes(key.xkey.parent_fingerprint.to_bytes()),
-                        child_num: u32::from(key.xkey.child_number),
-                        chain_code: key.xkey.chain_code.to_bytes().to_vec(),
-                        private_key: None,
-                        public_key: key.xkey.public_key.serialize().to_vec(),
-                    },
+                node: protos::multisig_redeem_script_type::HDNodePathType {
+                    node: MessageField::some(protos::HDNodeType {
+                        depth: Some(u32::from(key.xkey.depth)),
+                        fingerprint: Some(u32::from_be_bytes(
+                            key.xkey.parent_fingerprint.to_bytes(),
+                        )),
+                        child_num: Some(u32::from(key.xkey.child_number)),
+                        chain_code: Some(key.xkey.chain_code.to_bytes().to_vec()),
+                        public_key: Some(key.xkey.public_key.serialize().to_vec()),
+                        ..Default::default()
+                    }),
                     address_n: key.derivation_path.to_u32_vec(),
+                    ..Default::default()
                 },
             })
         }
@@ -1481,9 +1504,9 @@ fn multisig_key(
             Ok(MultisigKey {
                 pubkey: pubkey.clone(),
                 path: origin_path(key.origin.as_ref()),
-                node: btc::multisig_redeem_script_type::HdNodePathType {
-                    node: placeholder_hd_node(pubkey),
-                    address_n: Vec::new(),
+                node: protos::multisig_redeem_script_type::HDNodePathType {
+                    node: MessageField::some(placeholder_hd_node(pubkey)),
+                    ..Default::default()
                 },
             })
         }
@@ -1538,7 +1561,7 @@ fn spend_script_type(
     input: &bitcoin::psbt::Input,
     script_pubkey: &bitcoin::Script,
     xpubs: &std::collections::BTreeMap<Xpub, (Fingerprint, DerivationPath)>,
-) -> Result<btc::InputScriptType, TrezorError> {
+) -> Result<InputScriptType, TrezorError> {
     let p2sh = script_pubkey.is_p2sh();
     let script = if p2sh {
         let redeem_script = input
@@ -1574,9 +1597,9 @@ fn spend_script_type(
             ));
         }
         return Ok(if p2sh {
-            btc::InputScriptType::Spendp2shwitness
+            InputScriptType::SPENDP2SHWITNESS
         } else {
-            btc::InputScriptType::Spendwitness
+            InputScriptType::SPENDWITNESS
         });
     }
     if parse_multisig(&script, &input.bip32_derivation, xpubs).is_some() {
@@ -1585,7 +1608,7 @@ fn spend_script_type(
                 "bare multisig inputs cannot be signed",
             ));
         }
-        return Ok(btc::InputScriptType::Spendmultisig);
+        return Ok(InputScriptType::SPENDMULTISIG);
     }
     if input.witness_script.is_some() {
         return Err(TrezorError::Unsupported(
@@ -1594,17 +1617,15 @@ fn spend_script_type(
     }
     match script.witness_version() {
         Some(bitcoin::WitnessVersion::V0) if script.is_p2wpkh() => Ok(if p2sh {
-            btc::InputScriptType::Spendp2shwitness
+            InputScriptType::SPENDP2SHWITNESS
         } else {
-            btc::InputScriptType::Spendwitness
+            InputScriptType::SPENDWITNESS
         }),
-        Some(bitcoin::WitnessVersion::V1) if script.is_p2tr() => {
-            Ok(btc::InputScriptType::Spendtaproot)
-        }
+        Some(bitcoin::WitnessVersion::V1) if script.is_p2tr() => Ok(InputScriptType::SPENDTAPROOT),
         Some(_) => Err(TrezorError::Unsupported(
             "only p2wpkh and p2tr witness inputs are supported",
         )),
-        None if script.is_p2pkh() => Ok(btc::InputScriptType::Spendaddress),
+        None if script.is_p2pkh() => Ok(InputScriptType::SPENDADDRESS),
         None => Err(TrezorError::Unsupported(
             "only p2pkh, p2wpkh and p2tr inputs are supported",
         )),
@@ -1624,13 +1645,12 @@ fn our_input(ctx: &SignCtx, index: usize) -> Result<(TxType, bool), TrezorError>
         .ok_or(TrezorError::InvalidInput("psbt input out of range".into()))?;
     let utxo = psbt_input
         .witness_utxo
-        .clone()
+        .as_ref()
         .or_else(|| {
             psbt_input
                 .non_witness_utxo
                 .as_ref()
                 .and_then(|tx| tx.output.get(txin.previous_output.vout as usize))
-                .cloned()
         })
         .ok_or(TrezorError::InvalidInput(
             "psbt input has no utxo to sign".into(),
@@ -1643,10 +1663,10 @@ fn our_input(ctx: &SignCtx, index: usize) -> Result<(TxType, bool), TrezorError>
             TxType {
                 inputs: vec![AckInput {
                     address_n: vec![0x8000_0054, 0x8000_0000 | coin_type, 0x8000_0000, 0, 0],
-                    prev_hash: prev_hash_bytes(txin.previous_output.txid),
-                    prev_index: txin.previous_output.vout,
+                    prev_hash: Some(prev_hash_bytes(txin.previous_output.txid).to_vec()),
+                    prev_index: Some(txin.previous_output.vout),
                     sequence: Some(txin.sequence.to_consensus_u32()),
-                    script_type: Some(btc::InputScriptType::Spendwitness as i32),
+                    script_type: Some(InputScriptType::SPENDWITNESS.into()),
                     amount: Some(utxo.value.to_sat()),
                     ..Default::default()
                 }],
@@ -1657,12 +1677,10 @@ fn our_input(ctx: &SignCtx, index: usize) -> Result<(TxType, bool), TrezorError>
     }
     let script_type = spend_script_type(psbt_input, &utxo.script_pubkey, &ctx.psbt.xpub)?;
     let multisig = match script_type {
-        btc::InputScriptType::Spendmultisig => {
-            psbt_input.redeem_script.as_ref().and_then(|script| {
-                parse_multisig(script, &psbt_input.bip32_derivation, &ctx.psbt.xpub)
-            })
-        }
-        btc::InputScriptType::Spendwitness | btc::InputScriptType::Spendp2shwitness => {
+        InputScriptType::SPENDMULTISIG => psbt_input.redeem_script.as_ref().and_then(|script| {
+            parse_multisig(script, &psbt_input.bip32_derivation, &ctx.psbt.xpub)
+        }),
+        InputScriptType::SPENDWITNESS | InputScriptType::SPENDP2SHWITNESS => {
             psbt_input.witness_script.as_ref().and_then(|script| {
                 parse_multisig(script, &psbt_input.bip32_derivation, &ctx.psbt.xpub)
             })
@@ -1671,7 +1689,7 @@ fn our_input(ctx: &SignCtx, index: usize) -> Result<(TxType, bool), TrezorError>
     };
     let mut ignore = false;
     let path = match script_type {
-        btc::InputScriptType::Spendtaproot => {
+        InputScriptType::SPENDTAPROOT => {
             ignore = psbt_input.tap_key_sig.is_some();
             taproot_derivation(psbt_input, ctx.master_fp)
         }
@@ -1689,12 +1707,12 @@ fn our_input(ctx: &SignCtx, index: usize) -> Result<(TxType, bool), TrezorError>
     let acked = TxType {
         inputs: vec![AckInput {
             address_n: address_n(&path),
-            prev_hash: prev_hash_bytes(txin.previous_output.txid),
-            prev_index: txin.previous_output.vout,
+            prev_hash: Some(prev_hash_bytes(txin.previous_output.txid).to_vec()),
+            prev_index: Some(txin.previous_output.vout),
             sequence: Some(txin.sequence.to_consensus_u32()),
-            script_type: Some(script_type as i32),
+            script_type: Some(script_type.into()),
             amount: Some(utxo.value.to_sat()),
-            multisig,
+            multisig: MessageField::from_option(multisig),
             ..Default::default()
         }],
         ..Default::default()
@@ -1715,11 +1733,11 @@ fn our_output(ctx: &SignCtx, index: usize) -> Result<TxType, TrezorError> {
         .ok_or(TrezorError::InvalidInput("psbt output out of range".into()))?;
     let network = network_of(&ctx.coin);
     let mut ack = AckOutput {
-        amount: txout.value.to_sat(),
+        amount: Some(txout.value.to_sat()),
         ..Default::default()
     };
     if txout.script_pubkey.is_op_return() {
-        ack.script_type = Some(btc::OutputScriptType::Paytoopreturn as i32);
+        ack.script_type = Some(OutputScriptType::PAYTOOPRETURN.into());
         ack.op_return_data = Some(op_return_data(&txout.script_pubkey)?);
         return Ok(TxType {
             outputs: vec![ack],
@@ -1728,10 +1746,10 @@ fn our_output(ctx: &SignCtx, index: usize) -> Result<TxType, TrezorError> {
     }
     let address = bitcoin::Address::from_script(&txout.script_pubkey, network)
         .map_err(|e| TrezorError::InvalidInput(e.to_string()))?;
-    ack.script_type = Some(btc::OutputScriptType::Paytoaddress as i32);
+    ack.script_type = Some(OutputScriptType::PAYTOADDRESS.into());
     ack.address = Some(address.to_string());
     if let Some(path) = change_derivation(psbt_output, &txout.script_pubkey, ctx.master_fp) {
-        ack.script_type = Some(change_script_type(&txout.script_pubkey) as i32);
+        ack.script_type = Some(change_script_type(&txout.script_pubkey).into());
         ack.address_n = address_n(&path);
         ack.address = None;
 
@@ -1779,9 +1797,9 @@ fn our_output(ctx: &SignCtx, index: usize) -> Result<TxType, TrezorError> {
             parse_multisig(script, &psbt_output.bip32_derivation, &ctx.psbt.xpub)
         }) {
             Some(multisig) => {
-                ack.multisig = Some(multisig);
+                ack.multisig = MessageField::some(multisig);
                 if !witness {
-                    ack.script_type = Some(btc::OutputScriptType::Paytomultisig as i32);
+                    ack.script_type = Some(OutputScriptType::PAYTOMULTISIG.into());
                 }
             }
             None if witness => {
@@ -1833,15 +1851,15 @@ fn change_derivation(
     our_derivation(&output.bip32_derivation, master_fp).map(|(_, path)| path)
 }
 
-fn change_script_type(script_pubkey: &bitcoin::Script) -> btc::OutputScriptType {
+fn change_script_type(script_pubkey: &bitcoin::Script) -> OutputScriptType {
     if script_pubkey.is_p2tr() {
-        btc::OutputScriptType::Paytotaproot
+        OutputScriptType::PAYTOTAPROOT
     } else if script_pubkey.is_p2wpkh() || script_pubkey.is_p2wsh() {
-        btc::OutputScriptType::Paytowitness
+        OutputScriptType::PAYTOWITNESS
     } else if script_pubkey.is_p2sh() {
-        btc::OutputScriptType::Paytop2shwitness
+        OutputScriptType::PAYTOP2SHWITNESS
     } else {
-        btc::OutputScriptType::Paytoaddress
+        OutputScriptType::PAYTOADDRESS
     }
 }
 
@@ -1903,18 +1921,19 @@ fn has_unsigned_key(ctx: &SignCtx) -> bool {
     })
 }
 
-fn drive_sign(ctx: &mut SignCtx, request: btc::TxRequest) -> Result<SignStep, TrezorError> {
-    if let Some(serialized) = request.serialized.as_ref()
-        && let (Some(index), Some(signature)) =
-            (serialized.signature_index, serialized.signature.as_ref())
+fn drive_sign(ctx: &mut SignCtx, request: protos::TxRequest) -> Result<SignStep, TrezorError> {
+    use protos::tx_request::RequestType;
+
+    if let Some(serialized) = request.serialized.into_option()
+        && let (Some(index), Some(signature)) = (serialized.signature_index, serialized.signature)
     {
-        ctx.signatures.push((index, signature.clone()));
+        ctx.signatures.push((index, signature));
     }
 
-    let details = request.details.unwrap_or_default();
+    let details = request.details.as_ref().unwrap_or_default();
     let request_type = request
         .request_type
-        .and_then(|ty| btc::tx_request::RequestType::try_from(ty).ok())
+        .and_then(|ty| ty.enum_value().ok())
         .ok_or(TrezorError::Unsupported("unknown transaction request"))?;
 
     let tx = match &details.tx_hash {
@@ -1924,7 +1943,7 @@ fn drive_sign(ctx: &mut SignCtx, request: btc::TxRequest) -> Result<SignStep, Tr
     let index = details.request_index.unwrap_or(0) as usize;
 
     let ack = match (request_type, tx) {
-        (btc::tx_request::RequestType::Txfinished, _) => {
+        (RequestType::TXFINISHED, _) => {
             let psbt = finish_sign(ctx)?;
             if has_unsigned_key(ctx) {
                 ctx.passes += 1;
@@ -1933,70 +1952,86 @@ fn drive_sign(ctx: &mut SignCtx, request: btc::TxRequest) -> Result<SignStep, Tr
                         "multisig signing did not converge".into(),
                     ));
                 }
-                return Ok(SignStep::Continue(api::sign_tx(
-                    ctx.tx.input.len() as u32,
-                    ctx.tx.output.len() as u32,
-                    ctx.tx.version.0 as u32,
-                    ctx.tx.lock_time.to_consensus_u32(),
-                    &ctx.coin,
-                )));
+                return Ok(SignStep::Continue(encode(&requests::sign_tx(
+                    &ctx.tx,
+                    ctx.coin.clone(),
+                    Some(false),
+                ))?));
             }
             return Ok(SignStep::Done(psbt));
         }
-        (btc::tx_request::RequestType::Txmeta, Some(prev)) => prev_meta(&prev),
-        (btc::tx_request::RequestType::Txmeta, None) => tx_meta(&ctx.tx),
-        (btc::tx_request::RequestType::Txinput, Some(prev)) => prev_input(&prev, index)?,
-        (btc::tx_request::RequestType::Txinput, None) => {
+        (RequestType::TXMETA, prev) => ack_transaction_meta(prev.unwrap_or(&ctx.tx)),
+        (RequestType::TXINPUT, Some(prev)) => ack_transaction_input(prev, index)
+            .map_err(|_| TrezorError::InvalidInput("previous input out of range".into()))?,
+        (RequestType::TXINPUT, None) => {
             let (acked, ignore) = our_input(ctx, index)?;
             if ignore {
                 ctx.ignored.insert(index);
             }
-            acked
+            protos::TxAck {
+                tx: MessageField::some(acked),
+                ..Default::default()
+            }
         }
-        (btc::tx_request::RequestType::Txoutput, Some(prev)) => prev_output(&prev, index)?,
-        (btc::tx_request::RequestType::Txoutput, None) => our_output(ctx, index)?,
+        (RequestType::TXOUTPUT, Some(prev)) => ack_transaction_output(prev, index)
+            .map_err(|_| TrezorError::InvalidInput("previous output out of range".into()))?,
+        (RequestType::TXOUTPUT, None) => protos::TxAck {
+            tx: MessageField::some(our_output(ctx, index)?),
+            ..Default::default()
+        },
         (ty, _) => {
             return Err(TrezorError::Unsupported(match ty {
-                btc::tx_request::RequestType::Txextradata => "extra data is not supported",
-                btc::tx_request::RequestType::Txpaymentreq => "payment requests are not supported",
+                RequestType::TXEXTRADATA => "extra data is not supported",
+                RequestType::TXPAYMENTREQ => "payment requests are not supported",
                 _ => "origin transactions are not supported",
             }));
         }
     };
-    Ok(SignStep::Continue(api::tx_ack(ack)))
+    Ok(SignStep::Continue(encode(&ack)?))
 }
 
 pub(crate) fn address_n(path: &DerivationPath) -> Vec<u32> {
     path.into_iter().map(|child| u32::from(*child)).collect()
 }
 
-fn parse_xpub(xpub: &str) -> Result<Xpub, TrezorError> {
-    Xpub::from_str(xpub).map_err(|e| TrezorError::InvalidInput(e.to_string()))
+fn parse_xpub(response: &protos::PublicKey) -> Result<Xpub, TrezorError> {
+    responses::public_key(response).map_err(|err| TrezorError::InvalidInput(err.to_string()))
+}
+
+pub(crate) fn proto_script_type(value: TrezorInputScriptType) -> InputScriptType {
+    match value {
+        TrezorInputScriptType::SpendAddress => InputScriptType::SPENDADDRESS,
+        TrezorInputScriptType::SpendMultisig => InputScriptType::SPENDMULTISIG,
+        TrezorInputScriptType::External => InputScriptType::EXTERNAL,
+        TrezorInputScriptType::SpendWitness => InputScriptType::SPENDWITNESS,
+        TrezorInputScriptType::SpendP2shWitness => InputScriptType::SPENDP2SHWITNESS,
+        TrezorInputScriptType::SpendTaproot => InputScriptType::SPENDTAPROOT,
+    }
 }
 
 pub(crate) fn script_type(
     format: Option<AddressType>,
     path: &DerivationPath,
-) -> btc::InputScriptType {
+) -> TrezorInputScriptType {
     match format {
-        Some(AddressType::P2pkh) => btc::InputScriptType::Spendaddress,
-        Some(AddressType::P2sh) => btc::InputScriptType::Spendp2shwitness,
-        Some(AddressType::P2wpkh) => btc::InputScriptType::Spendwitness,
-        Some(AddressType::P2tr) => btc::InputScriptType::Spendtaproot,
+        Some(AddressType::P2pkh) => TrezorInputScriptType::SpendAddress,
+        Some(AddressType::P2sh) => TrezorInputScriptType::SpendP2shWitness,
+        Some(AddressType::P2wpkh) => TrezorInputScriptType::SpendWitness,
+        Some(AddressType::P2tr) => TrezorInputScriptType::SpendTaproot,
         _ => script_type_from_purpose(path),
     }
 }
 
-fn script_type_from_purpose(path: &DerivationPath) -> btc::InputScriptType {
+fn script_type_from_purpose(path: &DerivationPath) -> TrezorInputScriptType {
     match path
         .into_iter()
         .next()
         .map(|child| u32::from(*child) & 0x7fff_ffff)
     {
-        Some(44) => btc::InputScriptType::Spendaddress,
-        Some(49) => btc::InputScriptType::Spendp2shwitness,
-        Some(86) => btc::InputScriptType::Spendtaproot,
-        _ => btc::InputScriptType::Spendwitness,
+        Some(44) => TrezorInputScriptType::SpendAddress,
+        Some(49) => TrezorInputScriptType::SpendP2shWitness,
+        Some(86) => TrezorInputScriptType::SpendTaproot,
+        _ => TrezorInputScriptType::SpendWitness,
     }
 }
 
@@ -2016,34 +2051,37 @@ mod tests {
     use crate::common::{
         Command, DeviceCode, DisplayAddress, Error, ErrorKind, Response, Transmit,
     };
-    use prost::Message;
+    use core::str::FromStr;
+    use protobuf::EnumOrUnknown;
 
     const XPUB: &str = "xpub6CLSXAha9gjRDyBn9wvyegsMdWKwengbdwY838GnzdyUxXfL9w7YKhczFkTuW4VaApKBw7UYVzbddataVrzYNjK8LWcyBy7MSHfwi15HnZS";
 
     type Interp = TrezorInterpreter<Command, Transmit, Response, Error>;
 
-    fn decode_transmit<M: Message + Default>(transmit: Transmit) -> (u16, M) {
-        let (msg_type, payload) = api::parse_frame(&transmit.payload).unwrap();
-        (msg_type, M::decode(payload.as_slice()).unwrap())
+    fn decode_transmit<M: Message>(transmit: Transmit) -> (u16, M) {
+        let (msg_type, payload) = protocol::parse_frame(&transmit.payload).unwrap();
+        (msg_type, M::parse_from_bytes(payload).unwrap())
     }
 
-    fn framed<M: Message>(msg_type: MessageType, msg: &M) -> Vec<u8> {
-        api::frame(msg_type as u16, &msg.encode_to_vec())
+    fn framed<M: TrezorMessage>(msg: &M) -> Vec<u8> {
+        protocol::encode_message(msg).unwrap()
     }
 
-    fn public_key(xpub: &str, root_fingerprint: Option<u32>) -> btc::PublicKey {
-        btc::PublicKey {
-            node: pb::HdNodeType {
-                depth: 0,
-                fingerprint: 0,
-                child_num: 0,
-                chain_code: vec![0u8; 32],
-                private_key: None,
-                public_key: vec![0u8; 33],
-            },
-            xpub: xpub.to_string(),
+    fn test_features() -> protos::Features {
+        protos::Features {
+            major_version: Some(0),
+            minor_version: Some(0),
+            patch_version: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn public_key(xpub: &str, root_fingerprint: Option<u32>) -> protos::PublicKey {
+        protos::PublicKey {
+            node: MessageField::some(placeholder_hd_node(vec![0; 33])),
+            xpub: Some(xpub.to_owned()),
             root_fingerprint,
-            descriptor: None,
+            ..Default::default()
         }
     }
 
@@ -2080,7 +2118,7 @@ mod tests {
         };
         assert_eq!(
             spend_script_type(&input, &p2pkh_script(key), &Default::default()).unwrap(),
-            btc::InputScriptType::Spendaddress
+            InputScriptType::SPENDADDRESS
         );
     }
 
@@ -2105,18 +2143,16 @@ mod tests {
         let parsed = parse_multisig(&script, &Default::default(), &Default::default())
             .expect("multisig script");
 
-        assert_eq!(parsed.m, 2);
+        assert_eq!(parsed.m, Some(2));
         assert_eq!(parsed.signatures.len(), 3);
         assert!(parsed.signatures.iter().all(|sig| sig.is_empty()));
         assert_eq!(
             parsed
                 .pubkeys
                 .iter()
-                .map(|entry| entry.node.public_key.clone())
+                .map(|entry| entry.node.public_key())
                 .collect::<Vec<_>>(),
-            keys.iter()
-                .map(|key| key.serialize().to_vec())
-                .collect::<Vec<_>>()
+            keys.iter().map(|key| key.serialize()).collect::<Vec<_>>()
         );
         assert!(
             parsed
@@ -2163,8 +2199,8 @@ mod tests {
             parse_multisig(&script, &input.bip32_derivation, &xpubs).expect("multisig script");
         let entry = &parsed.pubkeys[0];
         assert_eq!(entry.address_n, vec![0, 7]);
-        assert_eq!(entry.node.chain_code, xpub.chain_code.to_bytes());
-        assert_eq!(entry.node.depth, 3);
+        assert_eq!(entry.node.chain_code(), xpub.chain_code.to_bytes());
+        assert_eq!(entry.node.depth(), 3);
     }
 
     fn sign_ctx_with(signed: &[bitcoin::secp256k1::PublicKey]) -> SignCtx {
@@ -2204,9 +2240,9 @@ mod tests {
         }
     }
 
-    fn tx_finished() -> btc::TxRequest {
-        btc::TxRequest {
-            request_type: Some(btc::tx_request::RequestType::Txfinished as i32),
+    fn tx_finished() -> protos::TxRequest {
+        protos::TxRequest {
+            request_type: Some(protos::tx_request::RequestType::TXFINISHED.into()),
             ..Default::default()
         }
     }
@@ -2229,24 +2265,178 @@ mod tests {
 
     #[test]
     fn unsupported_transaction_request_branches_are_explicit() {
-        for request_type in [
-            btc::tx_request::RequestType::Txextradata,
-            btc::tx_request::RequestType::Txpaymentreq,
-            btc::tx_request::RequestType::Txoriginput,
-            btc::tx_request::RequestType::Txorigoutput,
+        use protos::tx_request::RequestType;
+
+        for (request_type, expected) in [
+            (RequestType::TXEXTRADATA, "extra data is not supported"),
+            (
+                RequestType::TXPAYMENTREQ,
+                "payment requests are not supported",
+            ),
+            (
+                RequestType::TXORIGINPUT,
+                "origin transactions are not supported",
+            ),
+            (
+                RequestType::TXORIGOUTPUT,
+                "origin transactions are not supported",
+            ),
         ] {
             let mut ctx = sign_ctx_with(&[test_key(0), test_key(1)]);
             let Err(error) = drive_sign(
                 &mut ctx,
-                btc::TxRequest {
-                    request_type: Some(request_type as i32),
+                protos::TxRequest {
+                    request_type: Some(request_type.into()),
                     ..Default::default()
                 },
             ) else {
                 panic!("unsupported request was accepted")
             };
-            assert!(matches!(error, TrezorError::Unsupported(_)));
+            assert!(matches!(error, TrezorError::Unsupported(message) if message == expected));
         }
+    }
+
+    #[test]
+    fn previous_requests_find_full_transaction_on_later_input() {
+        use protos::tx_request::{RequestType, TxRequestDetailsType};
+
+        let mut ctx = sign_ctx_with(&[]);
+        let prev = Transaction {
+            version: bitcoin::transaction::Version::ONE,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(123),
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), 3),
+                script_sig: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+                sequence: bitcoin::Sequence(42),
+                ..Default::default()
+            }],
+            output: vec![
+                bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(50_000),
+                    script_pubkey: p2pkh_script(test_key(0)),
+                },
+                bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(60_000),
+                    script_pubkey: p2pkh_script(test_key(1)),
+                },
+            ],
+        };
+        let txid = prev.compute_txid();
+        let hash = prev_hash_bytes(txid);
+        ctx.tx.input[0].previous_output = bitcoin::OutPoint::new(txid, 0);
+        ctx.tx.input.push(bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::new(txid, 1),
+            ..Default::default()
+        });
+        ctx.psbt.unsigned_tx = ctx.tx.clone();
+        ctx.psbt.inputs[0].witness_utxo = Some(prev.output[0].clone());
+        ctx.psbt.inputs.push(bitcoin::psbt::Input::default());
+
+        let request = |request_type, request_index| protos::TxRequest {
+            request_type: Some(request_type),
+            details: MessageField::some(TxRequestDetailsType {
+                tx_hash: Some(hash.to_vec()),
+                request_index,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let missing = drive_sign(&mut ctx, request(RequestType::TXOUTPUT.into(), None));
+        assert!(matches!(
+            missing,
+            Err(TrezorError::InvalidInput(message)) if message ==
+                "psbt is missing the previous transaction the device asked for"
+        ));
+
+        ctx.psbt.inputs[1].non_witness_utxo = Some(prev);
+        let mut ack = |request_type| {
+            let SignStep::Continue(bytes) =
+                drive_sign(&mut ctx, request(request_type, None)).unwrap()
+            else {
+                panic!("expected a transaction ACK");
+            };
+            let (msg_type, payload) = protocol::parse_frame(&bytes).unwrap();
+            assert_eq!(msg_type, MessageType::MessageType_TxAck as u16);
+            protos::TxAck::parse_from_bytes(payload)
+                .unwrap()
+                .tx
+                .unwrap()
+        };
+        let meta = ack(RequestType::TXMETA.into());
+        assert_eq!(meta.version, Some(1));
+        assert_eq!(meta.lock_time, Some(123));
+        assert_eq!(meta.inputs_cnt, Some(1));
+        assert_eq!(meta.outputs_cnt, Some(2));
+        let input = ack(RequestType::TXINPUT.into());
+        assert_eq!(input.inputs.len(), 1);
+        assert_eq!(input.inputs[0].prev_hash(), &[1; 32]);
+        assert_eq!(input.inputs[0].prev_index, Some(3));
+        assert_eq!(input.inputs[0].script_sig(), &[0x51]);
+        assert_eq!(input.inputs[0].sequence, Some(42));
+        let output = ack(RequestType::TXOUTPUT.into());
+        assert_eq!(output.bin_outputs.len(), 1);
+        assert_eq!(output.bin_outputs[0].amount, Some(50_000));
+        assert_eq!(
+            output.bin_outputs[0].script_pubkey(),
+            p2pkh_script(test_key(0)).as_bytes()
+        );
+
+        for (request_type, expected) in [
+            (RequestType::TXINPUT, "previous input out of range"),
+            (RequestType::TXOUTPUT, "previous output out of range"),
+        ] {
+            assert!(matches!(
+                drive_sign(&mut ctx, request(request_type.into(), Some(5))),
+                Err(TrezorError::InvalidInput(message)) if message == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn transaction_request_requires_known_type_and_accepts_absent_metadata_details() {
+        use protos::tx_request::{RequestType, TxRequestDetailsType};
+
+        let mut ctx = sign_ctx_with(&[]);
+        for request_type in [None, Some(EnumOrUnknown::from_i32(77))] {
+            let frame = framed(&protos::TxRequest {
+                request_type,
+                ..Default::default()
+            });
+            let (_, payload) = protocol::parse_frame(&frame).unwrap();
+            assert!(matches!(
+                drive_sign(&mut ctx, decode(payload).unwrap()),
+                Err(TrezorError::Unsupported("unknown transaction request"))
+            ));
+        }
+        let request = protos::TxRequest {
+            request_type: Some(RequestType::TXMETA.into()),
+            ..Default::default()
+        };
+        let SignStep::Continue(bytes) = drive_sign(&mut ctx, request.clone()).unwrap() else {
+            panic!("expected current transaction metadata");
+        };
+        let (msg_type, payload) = protocol::parse_frame(&bytes).unwrap();
+        assert_eq!(msg_type, MessageType::MessageType_TxAck as u16);
+        let meta = protos::TxAck::parse_from_bytes(payload)
+            .unwrap()
+            .tx
+            .unwrap();
+        assert_eq!(meta.version, Some(2));
+        assert_eq!(meta.inputs_cnt, Some(1));
+        assert_eq!(meta.outputs_cnt, Some(0));
+
+        let bad_hash = protos::TxRequest {
+            details: MessageField::some(TxRequestDetailsType {
+                tx_hash: Some(vec![1]),
+                ..Default::default()
+            }),
+            ..request
+        };
+        assert!(matches!(
+            drive_sign(&mut ctx, bad_hash),
+            Err(TrezorError::InvalidInput(message)) if message ==
+                "psbt is missing the previous transaction the device asked for"
+        ));
     }
 
     #[test]
@@ -2360,17 +2550,17 @@ mod tests {
 
     #[test]
     fn passphrase_entry_capability_comes_from_features_not_the_model() {
-        let one = mgmt::Features {
+        let one = protos::Features {
             model: Some("1".into()),
-            capabilities: vec![mgmt::features::Capability::PassphraseEntry as i32],
-            ..Default::default()
+            capabilities: vec![protos::features::Capability::Capability_PassphraseEntry.into()],
+            ..test_features()
         };
         assert!(features_info(one, Network::Testnet).on_device_passphrase_entry);
 
-        let model_t = mgmt::Features {
+        let model_t = protos::Features {
             model: Some("T".into()),
             capabilities: Vec::new(),
-            ..Default::default()
+            ..test_features()
         };
         assert!(!features_info(model_t, Network::Testnet).on_device_passphrase_entry);
     }
@@ -2384,15 +2574,19 @@ mod tests {
                 display: false,
             })
             .unwrap();
-        let (msg_type, msg): (u16, btc::GetPublicKey) = decode_transmit(transmit);
-        assert_eq!(msg_type, MessageType::GetPublicKey as u16);
+        let (_, payload) = protocol::parse_frame(&transmit.payload).unwrap();
+        assert!(payload.starts_with(&[
+            0x08, 0xd4, 0x80, 0x80, 0x80, 0x08, // 84'
+            0x08, 0x80, 0x80, 0x80, 0x80, 0x08, // 0'
+            0x08, 0x80, 0x80, 0x80, 0x80, 0x08, // 0'
+        ]));
+        let (msg_type, msg): (u16, protos::GetPublicKey) = decode_transmit(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_GetPublicKey as u16);
         assert_eq!(msg.address_n, vec![0x8000_0054, 0x8000_0000, 0x8000_0000]);
-        assert_eq!(
-            msg.script_type,
-            Some(btc::InputScriptType::Spendwitness as i32)
-        );
+        assert_eq!(msg.script_type, Some(InputScriptType::SPENDWITNESS.into()));
         assert_eq!(msg.coin_name.as_deref(), Some("Bitcoin"));
         assert_eq!(msg.ignore_xpub_magic, Some(true));
+        assert_eq!(msg.show_display, Some(false));
     }
 
     #[test]
@@ -2404,7 +2598,7 @@ mod tests {
                 display: false,
             })
             .unwrap();
-        let reply = framed(MessageType::PublicKey, &public_key(XPUB, None));
+        let reply = framed(&public_key(XPUB, None));
         assert!(interp.exchange(reply).unwrap().is_none());
         match interp.end().unwrap() {
             Response::Xpub(xpub) => assert_eq!(xpub.to_string(), XPUB),
@@ -2416,11 +2610,11 @@ mod tests {
     fn get_master_fingerprint_reads_root_fingerprint() {
         let mut interp = Interp::default();
         let transmit = interp.start(Command::GetMasterFingerprint).unwrap();
-        let (msg_type, msg): (u16, btc::GetPublicKey) = decode_transmit(transmit);
-        assert_eq!(msg_type, MessageType::GetPublicKey as u16);
+        let (msg_type, msg): (u16, protos::GetPublicKey) = decode_transmit(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_GetPublicKey as u16);
         assert!(msg.address_n.is_empty());
 
-        let reply = framed(MessageType::PublicKey, &public_key(XPUB, Some(0x1a2b_3c4d)));
+        let reply = framed(&public_key(XPUB, Some(0x1a2b_3c4d)));
         assert!(interp.exchange(reply).unwrap().is_none());
         match interp.end().unwrap() {
             Response::MasterFingerprint(fingerprint) => {
@@ -2434,7 +2628,7 @@ mod tests {
     fn get_master_fingerprint_falls_back_to_xpub() {
         let mut interp = Interp::default();
         interp.start(Command::GetMasterFingerprint).unwrap();
-        let reply = framed(MessageType::PublicKey, &public_key(XPUB, None));
+        let reply = framed(&public_key(XPUB, None));
         assert!(interp.exchange(reply).unwrap().is_none());
         let expected = Xpub::from_str(XPUB).unwrap().fingerprint();
         match interp.end().unwrap() {
@@ -2445,21 +2639,19 @@ mod tests {
 
     #[test]
     fn sign_message_encodes_the_request_then_splits_the_signature() {
-        let mut interp = Interp::default().with_network(Network::Testnet);
+        let mut interp = Interp::default().with_network(Network::Signet);
         let transmit = interp
             .start(Command::SignMessage {
-                message: b"hello".to_vec(),
+                message: "cafe\u{301}".as_bytes().to_vec(),
                 path: "m/44'/1'/0'/0/0".parse().unwrap(),
             })
             .unwrap();
-        let (msg_type, msg): (u16, btc::SignMessage) = decode_transmit(transmit);
-        assert_eq!(msg_type, MessageType::SignMessage as u16);
-        assert_eq!(msg.message, b"hello".to_vec());
+        let (msg_type, msg): (u16, protos::SignMessage) = decode_transmit(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_SignMessage as u16);
+        assert_eq!(msg.message.as_deref(), Some("cafe\u{301}".as_bytes()));
+        assert_eq!(msg.no_script_type, Some(false));
         assert_eq!(msg.coin_name.as_deref(), Some("Testnet"));
-        assert_eq!(
-            msg.script_type,
-            Some(btc::InputScriptType::Spendaddress as i32)
-        );
+        assert_eq!(msg.script_type, Some(InputScriptType::SPENDADDRESS.into()));
         assert_eq!(
             msg.address_n,
             vec![0x8000_002c, 0x8000_0001, 0x8000_0000, 0, 0]
@@ -2467,13 +2659,11 @@ mod tests {
 
         let mut signature = vec![0x1f];
         signature.extend_from_slice(&[1u8; 64]);
-        let signed = framed(
-            MessageType::MessageSignature,
-            &btc::MessageSignature {
-                address: "mtestaddress".to_string(),
-                signature,
-            },
-        );
+        let signed = framed(&protos::MessageSignature {
+            address: Some("mtestaddress".into()),
+            signature: Some(signature),
+            ..Default::default()
+        });
         assert!(interp.exchange(signed).unwrap().is_none());
         match interp.end().unwrap() {
             Response::Signature(header, signature) => {
@@ -2497,27 +2687,21 @@ mod tests {
                 None,
             ))
             .unwrap();
-        let (msg_type, msg): (u16, btc::GetAddress) = decode_transmit(transmit);
-        assert_eq!(msg_type, MessageType::GetAddress as u16);
-        assert_eq!(
-            msg.script_type,
-            Some(btc::InputScriptType::Spendtaproot as i32)
-        );
+        let (msg_type, msg): (u16, protos::GetAddress) = decode_transmit(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_GetAddress as u16);
+        assert_eq!(msg.script_type, Some(InputScriptType::SPENDTAPROOT.into()));
         assert_eq!(msg.show_display, Some(true));
         assert_eq!(msg.coin_name.as_deref(), Some("Testnet"));
 
-        let button = framed(MessageType::ButtonRequest, &pb::ButtonRequest::default());
+        let button = framed(&protos::ButtonRequest::default());
         let ack = interp.exchange(button).unwrap().expect("button ack");
-        let (ack_type, _): (u16, pb::ButtonAck) = decode_transmit(ack);
-        assert_eq!(ack_type, MessageType::ButtonAck as u16);
+        let (ack_type, _): (u16, protos::ButtonAck) = decode_transmit(ack);
+        assert_eq!(ack_type, MessageType::MessageType_ButtonAck as u16);
 
-        let address = framed(
-            MessageType::Address,
-            &btc::Address {
-                address: "tb1pexampleaddress".to_string(),
-                mac: None,
-            },
-        );
+        let address = framed(&protos::Address {
+            address: Some("tb1pexampleaddress".into()),
+            ..Default::default()
+        });
         assert!(interp.exchange(address).unwrap().is_none());
         match interp.end().unwrap() {
             Response::Address(address) => assert_eq!(address, "tb1pexampleaddress"),
@@ -2549,24 +2733,25 @@ mod tests {
         })
     }
 
-    fn start_multisig(interp: &mut Interp, address: DisplayAddress) -> btc::GetAddress {
+    fn start_multisig(interp: &mut Interp, address: DisplayAddress) -> protos::GetAddress {
         let transmit = interp
             .start(Command::DisplayAddress(address, None))
             .unwrap();
-        let (msg_type, msg): (u16, btc::GetAddress) = decode_transmit(transmit);
-        assert_eq!(msg_type, MessageType::GetAddress as u16);
+        let (msg_type, msg): (u16, protos::GetAddress) = decode_transmit(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_GetAddress as u16);
         msg
     }
 
-    fn refuse_path(interp: &mut Interp) -> Option<btc::GetAddress> {
-        let failure = pb::Failure {
-            code: Some(pb::failure::FailureType::FailureDataError as i32),
+    fn refuse_path(interp: &mut Interp) -> Option<protos::GetAddress> {
+        let failure = protos::Failure {
+            code: Some(protos::failure::FailureType::Failure_DataError.into()),
             message: Some("Can't encode address".to_string()),
+            ..Default::default()
         };
         interp
-            .exchange(framed(MessageType::Failure, &failure))
+            .exchange(framed(&failure))
             .expect("probe the next path")
-            .map(|transmit| decode_transmit::<btc::GetAddress>(transmit).1)
+            .map(|transmit| decode_transmit::<protos::GetAddress>(transmit).1)
     }
 
     fn path_of(key: &DescriptorPublicKey) -> Vec<u32> {
@@ -2576,7 +2761,7 @@ mod tests {
         key.origin.as_ref().expect("test key origin").1.to_u32_vec()
     }
 
-    fn cosigner_pubkeys(msg: &btc::GetAddress) -> Vec<String> {
+    fn cosigner_pubkeys(msg: &protos::GetAddress) -> Vec<String> {
         use bitcoin::hex::DisplayHex;
 
         msg.multisig
@@ -2584,7 +2769,7 @@ mod tests {
             .expect("multisig script")
             .pubkeys
             .iter()
-            .map(|key| key.node.public_key.to_lower_hex_string())
+            .map(|key| key.node.public_key().to_lower_hex_string())
             .collect()
     }
 
@@ -2594,13 +2779,10 @@ mod tests {
         let msg = start_multisig(&mut interp, multisig_address(false));
 
         let multisig = msg.multisig.as_ref().expect("multisig script");
-        assert_eq!(multisig.m, 2);
+        assert_eq!(multisig.m, Some(2));
         assert_eq!(multisig.signatures.len(), 3);
         assert!(multisig.signatures.iter().all(|sig| sig.is_empty()));
-        assert_eq!(
-            msg.script_type,
-            Some(btc::InputScriptType::Spendwitness as i32)
-        );
+        assert_eq!(msg.script_type, Some(InputScriptType::SPENDWITNESS.into()));
         assert_eq!(msg.show_display, Some(true));
         assert_eq!(msg.coin_name.as_deref(), Some("Testnet"));
         assert_eq!(
@@ -2612,13 +2794,10 @@ mod tests {
             vec![COSIGNER_A, COSIGNER_B, OUR_COSIGNER]
         );
 
-        let address = framed(
-            MessageType::Address,
-            &btc::Address {
-                address: "tb1qmultisig".to_string(),
-                mac: None,
-            },
-        );
+        let address = framed(&protos::Address {
+            address: Some("tb1qmultisig".into()),
+            ..Default::default()
+        });
         assert!(interp.exchange(address).unwrap().is_none());
         match interp.end().unwrap() {
             Response::Address(address) => assert_eq!(address, "tb1qmultisig"),
@@ -2664,10 +2843,7 @@ mod tests {
             cosigner_pubkeys(&msg),
             vec![UNCOMPRESSED_COSIGNER, OUR_COSIGNER]
         );
-        assert_eq!(
-            msg.script_type,
-            Some(btc::InputScriptType::Spendmultisig as i32)
-        );
+        assert_eq!(msg.script_type, Some(InputScriptType::SPENDMULTISIG.into()));
     }
 
     const XPUB_COSIGNER: &str = "tpubDCHRnuvE95JrpEVTUmr36sK3K9ADf3s3aztpXzL8coBeCTE8cHV8PjxS6SjWJM3GfPn798gyEa3dRPgjoUDSuNfuC9xz4PHznwKEk2XL7X1";
@@ -2692,18 +2868,18 @@ mod tests {
 
         let xpub = Xpub::from_str(XPUB_COSIGNER).unwrap();
         let entry = &msg.multisig.as_ref().expect("multisig script").pubkeys[0];
-        assert_eq!(entry.node.depth, 3);
-        assert_eq!(entry.node.child_num, 0x8000_0000);
+        assert_eq!(entry.node.depth(), 3);
+        assert_eq!(entry.node.child_num(), 0x8000_0000);
         assert_eq!(
-            entry.node.fingerprint,
+            entry.node.fingerprint(),
             u32::from_be_bytes(xpub.parent_fingerprint.to_bytes())
         );
         assert_ne!(
-            entry.node.fingerprint,
+            entry.node.fingerprint(),
             u32::from_be_bytes(xpub.fingerprint().to_bytes())
         );
-        assert_eq!(entry.node.chain_code, xpub.chain_code.to_bytes());
-        assert_eq!(entry.node.public_key, xpub.public_key.serialize());
+        assert_eq!(entry.node.chain_code(), xpub.chain_code.to_bytes());
+        assert_eq!(entry.node.public_key(), xpub.public_key.serialize());
         assert_eq!(entry.address_n, vec![0, 7]);
         assert_eq!(
             msg.address_n,
@@ -2724,13 +2900,10 @@ mod tests {
         let third = refuse_path(&mut interp).expect("third candidate");
         assert_eq!(third.address_n, path_of(&multisig_keys()[2]));
 
-        let address = framed(
-            MessageType::Address,
-            &btc::Address {
-                address: "tb1qmultisig".to_string(),
-                mac: None,
-            },
-        );
+        let address = framed(&protos::Address {
+            address: Some("tb1qmultisig".into()),
+            ..Default::default()
+        });
         assert!(interp.exchange(address).unwrap().is_none());
         match interp.end().unwrap() {
             Response::Address(address) => assert_eq!(address, "tb1qmultisig"),
@@ -2744,12 +2917,13 @@ mod tests {
         start_multisig(&mut interp, multisig_address(false));
         assert!(refuse_path(&mut interp).is_some());
 
-        let failure = pb::Failure {
-            code: Some(pb::failure::FailureType::FailurePinExpected as i32),
+        let failure = protos::Failure {
+            code: Some(protos::failure::FailureType::Failure_PinExpected.into()),
             message: Some("PIN expected".to_string()),
+            ..Default::default()
         };
         assert!(matches!(
-            interp.exchange(framed(MessageType::Failure, &failure)),
+            interp.exchange(framed(&failure)),
             Err(e) if e.kind() == ErrorKind::Locked
                 && e.device_code() == Some(DeviceCode::Trezor(5))
         ));
@@ -2762,37 +2936,38 @@ mod tests {
         assert!(refuse_path(&mut interp).is_some());
         assert!(refuse_path(&mut interp).is_some());
 
-        let failure = pb::Failure {
-            code: Some(pb::failure::FailureType::FailureDataError as i32),
+        let failure = protos::Failure {
+            code: Some(protos::failure::FailureType::Failure_DataError.into()),
             message: Some("Can't encode address".to_string()),
+            ..Default::default()
         };
         assert!(matches!(
-            interp.exchange(framed(MessageType::Failure, &failure)),
+            interp.exchange(framed(&failure)),
             Err(e) if e.device_code() == Some(DeviceCode::Trezor(3))
                 && e.message() == "Can't encode address"
         ));
     }
 
     #[test]
-    fn device_failure_maps_to_error() {
+    fn device_failure_preserves_raw_unknown_code() {
         let mut interp = Interp::default();
         interp.start(Command::GetMasterFingerprint).unwrap();
-        let failure = pb::Failure {
-            code: Some(pb::failure::FailureType::FailureProcessError as i32),
-            message: Some("boom".to_string()),
-        };
-        let frame = framed(MessageType::Failure, &failure);
+        let frame = framed(&protos::Failure {
+            code: Some(EnumOrUnknown::from_i32(1234)),
+            message: Some("boom".into()),
+            ..Default::default()
+        });
         assert!(matches!(
             interp.exchange(frame),
-            Err(e) if matches!(e.device_code(), Some(DeviceCode::Trezor(_)))
+            Err(e) if e.device_code() == Some(DeviceCode::Trezor(1234)) && e.message() == "boom"
         ));
     }
 
-    fn locked_features() -> mgmt::Features {
-        mgmt::Features {
+    fn locked_features() -> protos::Features {
+        protos::Features {
             pin_protection: Some(true),
             unlocked: Some(false),
-            ..Default::default()
+            ..test_features()
         }
     }
 
@@ -2808,15 +2983,15 @@ mod tests {
     fn prompt_pin_opens_a_session_then_raises_the_keypad() {
         let mut interp = Interp::default();
         let transmit = interp.start(Command::PromptPin).unwrap();
-        let (msg_type, _) = decode_transmit::<mgmt::Initialize>(transmit);
-        assert_eq!(msg_type, MessageType::Initialize as u16);
+        let (msg_type, _) = decode_transmit::<protos::Initialize>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_Initialize as u16);
 
         let transmit = interp
-            .exchange(framed(MessageType::Features, &locked_features()))
+            .exchange(framed(&locked_features()))
             .unwrap()
             .unwrap();
-        let (msg_type, request) = decode_transmit::<btc::GetPublicKey>(transmit);
-        assert_eq!(msg_type, MessageType::GetPublicKey as u16);
+        let (msg_type, request) = decode_transmit::<protos::GetPublicKey>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_GetPublicKey as u16);
         assert_eq!(
             request.address_n,
             vec![0x8000_002c, 0x8000_0001, 0x8000_0000]
@@ -2825,10 +3000,7 @@ mod tests {
 
         assert!(
             interp
-                .exchange(framed(
-                    MessageType::PinMatrixRequest,
-                    &pb::PinMatrixRequest::default(),
-                ))
+                .exchange(framed(&protos::PinMatrixRequest::default()))
                 .unwrap()
                 .is_none()
         );
@@ -2842,12 +3014,12 @@ mod tests {
     fn prompt_pin_refuses_a_device_that_has_no_pin() {
         let mut interp = Interp::default();
         interp.start(Command::PromptPin).unwrap();
-        let features = mgmt::Features {
+        let features = protos::Features {
             pin_protection: Some(false),
-            ..Default::default()
+            ..test_features()
         };
         assert!(matches!(
-            interp.exchange(framed(MessageType::Features, &features)),
+            interp.exchange(framed(&features)),
             Err(e) if e.kind() == ErrorKind::AlreadyUnlocked
                 && e.message() == TrezorError::NO_PIN_NEEDED
         ));
@@ -2857,13 +3029,13 @@ mod tests {
     fn prompt_pin_refuses_a_device_already_unlocked() {
         let mut interp = Interp::default();
         interp.start(Command::PromptPin).unwrap();
-        let features = mgmt::Features {
+        let features = protos::Features {
             pin_protection: Some(true),
             unlocked: Some(true),
-            ..Default::default()
+            ..test_features()
         };
         assert!(matches!(
-            interp.exchange(framed(MessageType::Features, &features)),
+            interp.exchange(framed(&features)),
             Err(e) if e.kind() == ErrorKind::AlreadyUnlocked
                 && e.message() == TrezorError::PIN_ALREADY_SENT
         ));
@@ -2873,11 +3045,11 @@ mod tests {
     fn send_pin_encodes_positions_and_reports_success() {
         let mut interp = Interp::default();
         let transmit = interp.start(send_pin_command("796")).unwrap();
-        let (msg_type, ack) = decode_transmit::<pb::PinMatrixAck>(transmit);
-        assert_eq!(msg_type, MessageType::PinMatrixAck as u16);
-        assert_eq!(ack.pin, "796");
+        let (msg_type, ack) = decode_transmit::<protos::PinMatrixAck>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_PinMatrixAck as u16);
+        assert_eq!(ack.pin.as_deref(), Some("796"));
 
-        let frame = framed(MessageType::PublicKey, &public_key(XPUB, Some(0x0102_0304)));
+        let frame = framed(&public_key(XPUB, Some(0x0102_0304)));
         assert!(interp.exchange(frame).unwrap().is_none());
         assert!(matches!(
             interp.end().unwrap(),
@@ -2888,17 +3060,18 @@ mod tests {
     #[test]
     fn send_pin_distinguishes_cancellation_from_rejection() {
         for code in [
-            pb::failure::FailureType::FailureActionCancelled,
-            pb::failure::FailureType::FailurePinCancelled,
+            protos::failure::FailureType::Failure_ActionCancelled,
+            protos::failure::FailureType::Failure_PinCancelled,
         ] {
             let mut interp = Interp::default();
             interp.start(send_pin_command("1234")).unwrap();
-            let failure = pb::Failure {
-                code: Some(code as i32),
+            let failure = protos::Failure {
+                code: Some(code.into()),
                 message: None,
+                ..Default::default()
             };
             assert!(matches!(
-                interp.exchange(framed(MessageType::Failure, &failure)),
+                interp.exchange(framed(&failure)),
                 Err(e) if e.kind() == ErrorKind::UserCancelled
                     && e.device_code() == Some(DeviceCode::Trezor(code as i32))
             ));
@@ -2906,19 +3079,17 @@ mod tests {
 
         let mut interp = Interp::default();
         interp.start(send_pin_command("1234")).unwrap();
-        let failure = pb::Failure {
-            code: Some(pb::failure::FailureType::FailurePinInvalid as i32),
+        let failure = protos::Failure {
+            code: Some(protos::failure::FailureType::Failure_PinInvalid.into()),
             message: None,
+            ..Default::default()
         };
-        let transmit = interp
-            .exchange(framed(MessageType::Failure, &failure))
-            .unwrap()
-            .unwrap();
-        let (msg_type, _) = decode_transmit::<mgmt::GetFeatures>(transmit);
-        assert_eq!(msg_type, MessageType::GetFeatures as u16);
+        let transmit = interp.exchange(framed(&failure)).unwrap().unwrap();
+        let (msg_type, _) = decode_transmit::<protos::GetFeatures>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_GetFeatures as u16);
 
         assert!(matches!(
-            interp.exchange(framed(MessageType::Features, &locked_features())),
+            interp.exchange(framed(&locked_features())),
             Err(e) if e.kind() == ErrorKind::WrongPin
                 && e.device_code() == Some(DeviceCode::Trezor(7))
         ));
@@ -2929,16 +3100,16 @@ mod tests {
         let mut interp = Interp::default();
         interp.start(send_pin_command("1234")).unwrap();
         interp
-            .exchange(framed(MessageType::Failure, &pb::Failure::default()))
+            .exchange(framed(&protos::Failure::default()))
             .unwrap();
 
-        let features = mgmt::Features {
+        let features = protos::Features {
             pin_protection: Some(true),
             unlocked: Some(true),
-            ..Default::default()
+            ..test_features()
         };
         assert!(matches!(
-            interp.exchange(framed(MessageType::Features, &features)),
+            interp.exchange(framed(&features)),
             Err(e) if e.kind() == ErrorKind::AlreadyUnlocked
                 && e.message() == TrezorError::PIN_ALREADY_SENT
         ));
@@ -2950,17 +3121,15 @@ mod tests {
         interp.start(send_pin_command("1234")).unwrap();
 
         let transmit = interp
-            .exchange(framed(
-                MessageType::PassphraseRequest,
-                &pb::PassphraseRequest::default(),
-            ))
+            .exchange(framed(&protos::PassphraseRequest::default()))
             .unwrap()
             .unwrap();
-        let (msg_type, ack) = decode_transmit::<pb::PassphraseAck>(transmit);
-        assert_eq!(msg_type, MessageType::PassphraseAck as u16);
+        let (msg_type, ack) = decode_transmit::<protos::PassphraseAck>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_PassphraseAck as u16);
         assert_eq!(ack.on_device, Some(false));
+        assert_eq!(ack.passphrase.as_deref(), Some(""));
 
-        let frame = framed(MessageType::PublicKey, &public_key(XPUB, Some(0x0102_0304)));
+        let frame = framed(&public_key(XPUB, Some(0x0102_0304)));
         assert!(interp.exchange(frame).unwrap().is_none());
         assert!(matches!(
             interp.end().unwrap(),
@@ -2972,21 +3141,16 @@ mod tests {
     fn a_keypad_request_outside_prompt_pin_cancels_then_points_at_the_pin_commands() {
         let mut interp = Interp::default();
         interp.start(Command::GetMasterFingerprint).unwrap();
-        let frame = framed(
-            MessageType::PinMatrixRequest,
-            &pb::PinMatrixRequest::default(),
-        );
+        let frame = framed(&protos::PinMatrixRequest::default());
         let transmit = interp.exchange(frame).unwrap().expect("cancel");
-        let (msg_type, _) = decode_transmit::<mgmt::Cancel>(transmit);
-        assert_eq!(msg_type, MessageType::Cancel as u16);
+        let (msg_type, _) = decode_transmit::<protos::Cancel>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_Cancel as u16);
 
-        let failure = framed(
-            MessageType::Failure,
-            &pb::Failure {
-                code: Some(pb::failure::FailureType::FailureActionCancelled as i32),
-                message: None,
-            },
-        );
+        let failure = framed(&protos::Failure {
+            code: Some(protos::failure::FailureType::Failure_ActionCancelled.into()),
+            message: None,
+            ..Default::default()
+        });
         let Err(e) = interp.exchange(failure) else {
             panic!("expected a locked-device error");
         };
@@ -3027,15 +3191,15 @@ mod tests {
     #[test]
     fn features_report_whether_a_pin_is_still_needed() {
         assert!(features_info(locked_features(), Network::Testnet).needs_pin_sent);
-        let unlocked = mgmt::Features {
+        let unlocked = protos::Features {
             pin_protection: Some(true),
             unlocked: Some(true),
-            ..Default::default()
+            ..test_features()
         };
         assert!(!features_info(unlocked, Network::Testnet).needs_pin_sent);
-        let no_pin = mgmt::Features {
+        let no_pin = protos::Features {
             pin_protection: Some(false),
-            ..Default::default()
+            ..test_features()
         };
         assert!(!features_info(no_pin, Network::Testnet).needs_pin_sent);
     }
@@ -3052,10 +3216,10 @@ mod tests {
     fn wipe_encodes_wipe_device_and_reports_success() {
         let mut interp = Interp::default();
         let transmit = interp.start(Command::Wipe).unwrap();
-        let (msg_type, _) = decode_transmit::<mgmt::WipeDevice>(transmit);
-        assert_eq!(msg_type, MessageType::WipeDevice as u16);
+        let (msg_type, _) = decode_transmit::<protos::WipeDevice>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_WipeDevice as u16);
 
-        let frame = framed(MessageType::Success, &pb::Success::default());
+        let frame = framed(&protos::Success::default());
         assert!(interp.exchange(frame).unwrap().is_none());
         assert!(matches!(
             interp.end().unwrap(),
@@ -3066,16 +3230,13 @@ mod tests {
     fn toggle_passphrase_from(enabled: bool) -> bool {
         let mut interp = Interp::default();
         interp.start(Command::TogglePassphrase).unwrap();
-        let features = mgmt::Features {
+        let features = protos::Features {
             passphrase_protection: Some(enabled),
-            ..Default::default()
+            ..test_features()
         };
-        let transmit = interp
-            .exchange(framed(MessageType::Features, &features))
-            .unwrap()
-            .unwrap();
-        let (msg_type, applied) = decode_transmit::<mgmt::ApplySettings>(transmit);
-        assert_eq!(msg_type, MessageType::ApplySettings as u16);
+        let transmit = interp.exchange(framed(&features)).unwrap().unwrap();
+        let (msg_type, applied) = decode_transmit::<protos::ApplySettings>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_ApplySettings as u16);
         applied.use_passphrase.unwrap()
     }
 
@@ -3107,13 +3268,10 @@ mod tests {
     fn unexpected_message_type_errors() {
         let mut interp = Interp::default();
         interp.start(Command::GetMasterFingerprint).unwrap();
-        let wrong = framed(
-            MessageType::Address,
-            &btc::Address {
-                address: "x".to_string(),
-                mac: None,
-            },
-        );
+        let wrong = framed(&protos::Address {
+            address: Some("x".into()),
+            ..Default::default()
+        });
         assert!(matches!(
             interp.exchange(wrong),
             Err(e) if e.kind() == ErrorKind::UnexpectedResponse
@@ -3131,9 +3289,36 @@ mod tests {
     }
 
     #[test]
+    fn malformed_payload_maps_to_decode_error() {
+        let mut interp = Interp::default();
+        interp.start(Command::GetVersion).unwrap();
+        let payload = &[0x10, 0x80];
+        assert!(matches!(
+            decode::<protos::Features>(payload),
+            Err(TrezorError::Decode(message)) if !message.is_empty()
+        ));
+        let frame = protocol::frame(MessageType::MessageType_Features as u16, payload).unwrap();
+        assert!(matches!(
+            interp.exchange(frame),
+            Err(error) if error.kind() == ErrorKind::Serialization
+                && !error.message().is_empty()
+        ));
+    }
+
+    #[test]
+    fn uninitialized_message_maps_to_encode_error() {
+        let error = encode(&protos::PinMatrixAck::new()).unwrap_err();
+        assert!(matches!(error, TrezorError::Encode(_)));
+        assert!(error.to_string().starts_with("protobuf encode error:"));
+        let error = Error::from(error);
+        assert_eq!(error.kind(), ErrorKind::Serialization);
+        assert!(!error.message().is_empty());
+    }
+
+    #[test]
     fn message_without_command_in_progress_errors() {
         let mut interp = Interp::default();
-        let frame = framed(MessageType::Features, &mgmt::Features::default());
+        let frame = framed(&test_features());
         assert!(matches!(
             interp.exchange(frame),
             Err(e) if e.kind() == ErrorKind::UnexpectedResponse
@@ -3149,7 +3334,7 @@ mod tests {
                 display: false,
             })
             .unwrap();
-        let reply = framed(MessageType::PublicKey, &public_key(XPUB, None));
+        let reply = framed(&public_key(XPUB, None));
         assert!(matches!(
             interp.exchange(reply),
             Err(e) if e.kind() == ErrorKind::WrongNetwork
@@ -3161,22 +3346,16 @@ mod tests {
     fn passphrase_request_is_auto_acked() {
         let mut interp = Interp::default();
         interp.start(Command::GetMasterFingerprint).unwrap();
-        let req = framed(
-            MessageType::PassphraseRequest,
-            &pb::PassphraseRequest::default(),
-        );
+        let req = framed(&protos::PassphraseRequest::default());
         let ack = interp.exchange(req).unwrap().expect("passphrase ack");
-        let (ack_type, msg): (u16, pb::PassphraseAck) = decode_transmit(ack);
-        assert_eq!(ack_type, MessageType::PassphraseAck as u16);
+        let (ack_type, msg): (u16, protos::PassphraseAck) = decode_transmit(ack);
+        assert_eq!(ack_type, MessageType::MessageType_PassphraseAck as u16);
         assert_eq!(msg.on_device, Some(true));
     }
 
     fn passphrase_ack(interp: &mut Interp) -> Result<Option<Transmit>, Error> {
         interp.start(Command::GetMasterFingerprint).unwrap();
-        interp.exchange(framed(
-            MessageType::PassphraseRequest,
-            &pb::PassphraseRequest::default(),
-        ))
+        interp.exchange(framed(&protos::PassphraseRequest::default()))
     }
 
     #[test]
@@ -3189,7 +3368,7 @@ mod tests {
         let ack = passphrase_ack(&mut interp)
             .unwrap()
             .expect("passphrase ack");
-        let (_, msg): (u16, pb::PassphraseAck) = decode_transmit(ack);
+        let (_, msg): (u16, protos::PassphraseAck) = decode_transmit(ack);
         assert_eq!(msg.on_device, Some(false));
         assert_eq!(msg.passphrase.as_deref(), Some("secret"));
     }
@@ -3202,7 +3381,7 @@ mod tests {
         let ack = passphrase_ack(&mut interp)
             .unwrap()
             .expect("passphrase ack");
-        let (_, msg): (u16, pb::PassphraseAck) = decode_transmit(ack);
+        let (_, msg): (u16, protos::PassphraseAck) = decode_transmit(ack);
         assert_eq!(msg.on_device, Some(true));
         assert_eq!(msg.passphrase, None);
     }
@@ -3213,7 +3392,7 @@ mod tests {
         let ack = passphrase_ack(&mut interp)
             .unwrap()
             .expect("passphrase ack");
-        let (_, msg): (u16, pb::PassphraseAck) = decode_transmit(ack);
+        let (_, msg): (u16, protos::PassphraseAck) = decode_transmit(ack);
         assert_eq!(msg.on_device, Some(false));
         assert_eq!(msg.passphrase.as_deref(), Some(""));
     }
@@ -3247,7 +3426,7 @@ mod tests {
         let ack = passphrase_ack(&mut interp)
             .unwrap()
             .expect("passphrase ack");
-        let (_, msg): (u16, pb::PassphraseAck) = decode_transmit(ack);
+        let (_, msg): (u16, protos::PassphraseAck) = decode_transmit(ack);
         assert_eq!(msg.passphrase.as_deref(), Some("cafe\u{301}"));
     }
 
@@ -3257,16 +3436,14 @@ mod tests {
             .with_on_device_passphrase(false)
             .with_passphrase(Some(crate::passphrase::HostPassphrase::new("a".repeat(51))));
         let transmit = passphrase_ack(&mut interp).unwrap().expect("cancel");
-        let (msg_type, _) = decode_transmit::<mgmt::Cancel>(transmit);
-        assert_eq!(msg_type, MessageType::Cancel as u16);
+        let (msg_type, _) = decode_transmit::<protos::Cancel>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_Cancel as u16);
 
-        let failure = framed(
-            MessageType::Failure,
-            &pb::Failure {
-                code: Some(pb::failure::FailureType::FailureActionCancelled as i32),
-                message: None,
-            },
-        );
+        let failure = framed(&protos::Failure {
+            code: Some(protos::failure::FailureType::Failure_ActionCancelled.into()),
+            message: None,
+            ..Default::default()
+        });
         assert!(matches!(
             interp.exchange(failure),
             Err(e) if e.kind() == ErrorKind::InvalidInput
@@ -3293,6 +3470,45 @@ mod tests {
                 )))
                 .wants_passphrase_protection()
         );
+    }
+
+    #[test]
+    fn setup_preserves_reset_field_presence_and_host_entropy() {
+        let mut interp = Interp::default().with_passphrase(Some(HostPassphrase::new("abc".into())));
+        interp
+            .start(Command::Setup(
+                common::SetupOptions::default(),
+                Some(common::DeviceContext::TrezorManagement(
+                    crate::trezor::ManagementContext::Setup {
+                        host_entropy: [42; 32],
+                    },
+                )),
+            ))
+            .unwrap();
+        // Features.initialized=false and model=T, without the nominally required version fields.
+        let features = protocol::frame(
+            MessageType::MessageType_Features as u16,
+            &[0x60, 0x00, 0xaa, 0x01, 0x01, b'T'],
+        )
+        .unwrap();
+        let transmit = interp.exchange(features).unwrap().unwrap();
+        let (id, reset) = decode_transmit::<protos::ResetDevice>(transmit);
+        assert_eq!(id, MessageType::MessageType_ResetDevice as u16);
+        assert_eq!(reset.strength, Some(128));
+        assert_eq!(reset.passphrase_protection, Some(true));
+        assert_eq!(reset.pin_protection, Some(true));
+        assert_eq!(reset.u2f_counter, Some(0));
+        assert_eq!(reset.skip_backup, Some(false));
+        assert_eq!(reset.no_backup, Some(false));
+        assert_eq!(reset.backup_type, Some(protos::BackupType::Bip39.into()));
+
+        let transmit = interp
+            .exchange(framed(&protos::EntropyRequest::new()))
+            .unwrap()
+            .unwrap();
+        let (id, ack) = decode_transmit::<protos::EntropyAck>(transmit);
+        assert_eq!(id, MessageType::MessageType_EntropyAck as u16);
+        assert_eq!(ack.entropy(), &[42; 32]);
     }
 
     #[test]
@@ -3326,17 +3542,24 @@ mod tests {
                 )),
             ))
             .unwrap();
-        let features = mgmt::Features {
+        let features = protos::Features {
             initialized: Some(false),
             model: Some("T".into()),
-            ..Default::default()
+            ..test_features()
         };
         let transmit = interp
-            .exchange(framed(MessageType::Features, &features))
+            .exchange(framed(&features))
             .unwrap()
             .expect("recovery device");
-        let (msg_type, recovery) = decode_transmit::<mgmt::RecoveryDevice>(transmit);
-        assert_eq!(msg_type, MessageType::RecoveryDevice as u16);
+        let (msg_type, recovery) = decode_transmit::<protos::RecoveryDevice>(transmit);
+        assert_eq!(msg_type, MessageType::MessageType_RecoveryDevice as u16);
         assert_eq!(recovery.u2f_counter, Some(1_763_000_000));
+        assert_eq!(recovery.word_count, Some(24));
+        assert_eq!(recovery.pin_protection, Some(true));
+        assert_eq!(recovery.passphrase_protection, Some(false));
+        assert_eq!(recovery.enforce_wordlist, Some(true));
+        assert!(recovery.type_.is_none());
+        assert!(recovery.input_method.is_none());
+        assert!(recovery.language.is_none());
     }
 }

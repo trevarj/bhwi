@@ -1,11 +1,10 @@
 //! KeepKey-specific protobuf request builders and wire message identifiers.
 
 use prost::Message;
+use trezor_client::{protocol, requests};
 
 use crate::keepkey::proto;
-use crate::trezor::proto::bitcoin as btc;
-
-pub use crate::trezor::api::{frame, parse_frame};
+use crate::trezor::{TrezorError, TrezorInputScriptType, interpreter::proto_script_type};
 
 /// Wire identifiers used by the KeepKey protocol profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,32 +74,34 @@ pub enum MessageType {
     DebugLinkState = 102,
 }
 
-fn encode<M: Message>(message_type: MessageType, message: &M) -> Vec<u8> {
-    frame(message_type as u16, &message.encode_to_vec())
+fn encode<M: Message>(message_type: MessageType, message: &M) -> Result<Vec<u8>, TrezorError> {
+    let payload_len = message.encoded_len();
+    let header = protocol::frame_header(message_type as u16, payload_len)
+        .map_err(|err| TrezorError::Encode(err.to_string()))?;
+    let len = header
+        .len()
+        .checked_add(payload_len)
+        .ok_or_else(|| TrezorError::Encode(protocol::CodecError::LengthOverflow.to_string()))?;
+    let mut frame = Vec::new();
+    frame.try_reserve_exact(len).map_err(|err| {
+        TrezorError::Encode(protocol::CodecError::AllocationFailed(err).to_string())
+    })?;
+    frame.extend_from_slice(&header);
+    // prost's raw encoder requires enough spare capacity for the entire message.
+    message.encode_raw(&mut frame);
+    Ok(frame)
 }
 
 /// Decodes a protobuf payload without its frame header.
-pub fn decode<M: Message + Default>(payload: &[u8]) -> Result<M, crate::trezor::TrezorError> {
-    M::decode(payload).map_err(crate::trezor::TrezorError::Decode)
-}
-
-/// Encodes a session-initialization request.
-pub fn initialize() -> Vec<u8> {
-    crate::trezor::api::initialize()
-}
-
-/// Encodes a device-features request.
-pub fn get_features() -> Vec<u8> {
-    crate::trezor::api::get_features()
-}
-
-/// Encodes a wallet-erasure request.
-pub fn wipe_device() -> Vec<u8> {
-    crate::trezor::api::wipe_device()
+pub fn decode<M: Message + Default>(payload: &[u8]) -> Result<M, TrezorError> {
+    M::decode(payload).map_err(|err| TrezorError::Decode(err.to_string()))
 }
 
 /// Encodes 128-bit wallet initialization with PIN protection and an optional label.
-pub fn reset_device(passphrase_protection: bool, label: Option<String>) -> Vec<u8> {
+pub fn reset_device(
+    passphrase_protection: bool,
+    label: Option<String>,
+) -> Result<Vec<u8>, TrezorError> {
     encode(
         MessageType::ResetDevice,
         &proto::ResetDevice {
@@ -123,7 +124,7 @@ pub fn recovery_device(
     passphrase_protection: bool,
     label: Option<String>,
     u2f_counter: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, TrezorError> {
     encode(
         MessageType::RecoveryDevice,
         &proto::RecoveryDevice {
@@ -141,28 +142,8 @@ pub fn recovery_device(
     )
 }
 
-/// Encodes caller-supplied entropy for a pending device entropy request.
-pub fn entropy_ack(entropy: &[u8]) -> Vec<u8> {
-    crate::trezor::api::entropy_ack(entropy)
-}
-
-/// Encodes a passphrase-protection settings update.
-pub fn apply_settings(use_passphrase: bool) -> Vec<u8> {
-    crate::trezor::api::apply_settings(use_passphrase)
-}
-
-/// Encodes cancellation of the pending device operation.
-pub fn cancel() -> Vec<u8> {
-    crate::trezor::api::cancel()
-}
-
-/// Encodes acknowledgement of a device confirmation prompt.
-pub fn button_ack() -> Vec<u8> {
-    crate::trezor::api::button_ack()
-}
-
 /// Encodes host passphrase text without normalization or length validation.
-pub fn passphrase_ack_from_host(passphrase: &str) -> Vec<u8> {
+pub fn passphrase_ack_from_host(passphrase: &str) -> Result<Vec<u8>, TrezorError> {
     #[derive(Clone, PartialEq, prost::Message)]
     struct PassphraseAck {
         #[prost(string, required, tag = "1")]
@@ -177,44 +158,28 @@ pub fn passphrase_ack_from_host(passphrase: &str) -> Vec<u8> {
     )
 }
 
-/// Encodes scrambled keypad positions without validating them.
-pub fn pin_matrix_ack(positions: &str) -> Vec<u8> {
-    crate::trezor::api::pin_matrix_ack(positions)
-}
-
 /// Encodes an extended-key request using BIP-32 child numbers and the selected coin.
-pub fn get_public_key(address_n: Vec<u32>, show_display: bool, coin_name: String) -> Vec<u8> {
-    encode(
-        MessageType::GetPublicKey,
-        &btc::GetPublicKey {
-            address_n,
-            show_display: Some(show_display),
-            coin_name: Some(coin_name),
-            script_type: Some(btc::InputScriptType::Spendaddress as i32),
-            ignore_xpub_magic: None,
-            ..Default::default()
-        },
-    )
-}
-
-/// Encodes transaction-signing metadata with consensus version and lock time.
-pub fn sign_tx(
-    inputs_count: u32,
-    outputs_count: u32,
-    version: u32,
-    lock_time: u32,
-    coin_name: &str,
-) -> Vec<u8> {
-    crate::trezor::api::sign_tx(inputs_count, outputs_count, version, lock_time, coin_name)
-}
-
-/// Encodes transaction data requested during signing.
-pub fn tx_ack(tx: btc::tx_ack::TransactionType) -> Vec<u8> {
-    crate::trezor::api::tx_ack(tx)
+pub fn get_public_key(
+    address_n: Vec<u32>,
+    show_display: bool,
+    coin_name: String,
+) -> Result<Vec<u8>, TrezorError> {
+    let request = requests::get_public_key(
+        address_n,
+        coin_name,
+        show_display,
+        Some(proto_script_type(TrezorInputScriptType::SpendAddress)),
+        None,
+    );
+    protocol::encode_message(&request).map_err(|err| TrezorError::Encode(err.to_string()))
 }
 
 /// Encodes legacy single-key message signing with a BIP-32 path and message bytes.
-pub fn sign_message(address_n: Vec<u32>, message: Vec<u8>, coin_name: String) -> Vec<u8> {
+pub fn sign_message(
+    address_n: Vec<u32>,
+    message: Vec<u8>,
+    coin_name: String,
+) -> Result<Vec<u8>, TrezorError> {
     #[derive(Clone, PartialEq, prost::Message)]
     struct SignMessage {
         #[prost(uint32, repeated, packed = "false", tag = "1")]
@@ -223,7 +188,7 @@ pub fn sign_message(address_n: Vec<u32>, message: Vec<u8>, coin_name: String) ->
         message: Vec<u8>,
         #[prost(string, optional, tag = "3")]
         coin_name: Option<String>,
-        #[prost(enumeration = "btc::InputScriptType", optional, tag = "4")]
+        #[prost(int32, optional, tag = "4")]
         script_type: Option<i32>,
     }
 
@@ -233,27 +198,16 @@ pub fn sign_message(address_n: Vec<u32>, message: Vec<u8>, coin_name: String) ->
             address_n,
             message,
             coin_name: Some(coin_name),
-            script_type: Some(btc::InputScriptType::Spendaddress as i32),
+            script_type: Some(proto_script_type(TrezorInputScriptType::SpendAddress) as i32),
         },
     )
-}
-
-/// Encodes address retrieval or display, optionally supplying a multisig script.
-pub fn get_address(
-    address_n: Vec<u32>,
-    show_display: bool,
-    script_type: btc::InputScriptType,
-    coin_name: String,
-    multisig: Option<btc::MultisigRedeemScriptType>,
-) -> Vec<u8> {
-    crate::trezor::api::get_address(address_n, show_display, script_type, coin_name, multisig)
 }
 
 /// Encodes a recovery character, mapping backspace to deletion and newline to completion.
 ///
 /// Other bytes become a one-character string; this builder does not validate
 /// lowercase ASCII or the recovery cursor position.
-pub fn character_ack(value: u8) -> Vec<u8> {
+pub fn character_ack(value: u8) -> Result<Vec<u8>, TrezorError> {
     let message = match value {
         0x08 => proto::CharacterAck {
             delete: Some(true),
@@ -272,7 +226,7 @@ pub fn character_ack(value: u8) -> Vec<u8> {
 }
 
 /// Encodes a debug-link state request for firmware exposing that interface.
-pub fn debug_link_get_state() -> Vec<u8> {
+pub fn debug_link_get_state() -> Result<Vec<u8>, TrezorError> {
     encode(MessageType::DebugLinkGetState, &proto::DebugLinkGetState {})
 }
 
@@ -280,10 +234,11 @@ pub fn debug_link_get_state() -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn payload(frame: Vec<u8>, message_type: MessageType) -> Vec<u8> {
-        let (actual, payload) = parse_frame(&frame).unwrap();
+    fn payload(frame: Result<Vec<u8>, TrezorError>, message_type: MessageType) -> Vec<u8> {
+        let frame = frame.unwrap();
+        let (actual, payload) = protocol::parse_frame(&frame).unwrap();
         assert_eq!(actual, message_type as u16);
-        payload
+        payload.to_vec()
     }
 
     #[test]
@@ -301,15 +256,15 @@ mod tests {
     }
 
     #[test]
-    fn sign_message_omits_the_trezor_only_field_five() {
+    fn sign_message_keeps_the_unpacked_path_and_omits_trezor_field_five() {
         assert_eq!(
             payload(
-                sign_message(vec![1], vec![b'x'], "Bitcoin".into()),
+                sign_message(vec![1, 2], vec![b'x'], "Bitcoin".into()),
                 MessageType::SignMessage,
             ),
             [
-                0x08, 0x01, 0x12, 0x01, b'x', 0x1a, 0x07, b'B', b'i', b't', b'c', b'o', b'i', b'n',
-                0x20, 0x00,
+                0x08, 0x01, 0x08, 0x02, 0x12, 0x01, b'x', 0x1a, 0x07, b'B', b'i', b't', b'c', b'o',
+                b'i', b'n', 0x20, 0x00,
             ]
         );
     }

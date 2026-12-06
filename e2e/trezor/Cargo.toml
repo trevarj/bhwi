@@ -9,5 +9,6 @@ license-file.workspace = true
 bhwi = { workspace = true, features = ["trezor"] }
 bhwi-async = { workspace = true, features = ["trezor"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+trezor-client.workspace = true
 
 bhwi-async-transport = { workspace = true, default-features = false, features = ["trezor"] }

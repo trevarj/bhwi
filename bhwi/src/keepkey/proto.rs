@@ -142,6 +142,29 @@ pub struct CharacterAck {
 #[derive(Clone, Copy, PartialEq, prost::Message)]
 pub struct DebugLinkGetState {}
 
+/// Wallet HD node nested in the KeepKey debug state.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HdNodeType {
+    /// Node depth in the BIP-32 tree.
+    #[prost(uint32, required, tag = "1")]
+    pub depth: u32,
+    /// Parent node fingerprint.
+    #[prost(uint32, required, tag = "2")]
+    pub fingerprint: u32,
+    /// BIP-32 child number.
+    #[prost(uint32, required, tag = "3")]
+    pub child_num: u32,
+    /// BIP-32 chain code.
+    #[prost(bytes = "vec", required, tag = "4")]
+    pub chain_code: Vec<u8>,
+    /// Private key exposed by debug firmware, when reported.
+    #[prost(bytes = "vec", optional, tag = "5")]
+    pub private_key: Option<Vec<u8>>,
+    /// Compressed public key.
+    #[prost(bytes = "vec", required, tag = "6")]
+    pub public_key: Vec<u8>,
+}
+
 /// Debug-link state, which can contain sensitive wallet material.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct DebugLinkState {
@@ -159,7 +182,7 @@ pub struct DebugLinkState {
     pub mnemonic: Option<String>,
     /// Wallet HD node exposed by debug firmware.
     #[prost(message, optional, tag = "5")]
-    pub node: Option<crate::trezor::proto::common::HdNodeType>,
+    pub node: Option<HdNodeType>,
     /// Whether passphrase protection is enabled.
     #[prost(bool, optional, tag = "6")]
     pub passphrase_protection: Option<bool>,
@@ -228,5 +251,26 @@ mod tests {
     fn debug_state_uses_the_pinned_string_mnemonic_field() {
         let decoded = DebugLinkState::decode([0x22, 0x03, b'o', b'n', b'e'].as_slice()).unwrap();
         assert_eq!(decoded.mnemonic.as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn debug_state_keeps_the_legacy_hd_node_tags() {
+        let payload = [
+            0x2a, 0x0f, 0x08, 0x01, 0x10, 0x02, 0x18, 0x03, 0x22, 0x01, 0x04, 0x2a, 0x01, 0x05,
+            0x32, 0x01, 0x06,
+        ];
+        let state = DebugLinkState::decode(payload.as_slice()).unwrap();
+        assert_eq!(
+            state.node.as_ref().unwrap(),
+            &HdNodeType {
+                depth: 1,
+                fingerprint: 2,
+                child_num: 3,
+                chain_code: vec![4],
+                private_key: Some(vec![5]),
+                public_key: vec![6],
+            }
+        );
+        assert_eq!(state.encode_to_vec(), payload);
     }
 }

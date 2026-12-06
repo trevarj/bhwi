@@ -2,15 +2,13 @@ use std::io;
 use std::net::UdpSocket as StdUdpSocket;
 use std::time::Duration;
 
-use bhwi::trezor::api;
 use tokio::net::UdpSocket;
+use trezor_client::protocol::encode_v1;
 
 pub const DEFAULT_DEBUGLINK_ADDR: &str = "127.0.0.1:21325";
 
 const DECISION: u16 = 100;
 const REPORT_SIZE: usize = 64;
-const CHUNK_SIZE: usize = 63;
-const REPORT_PREFIX: u8 = 0x3f;
 
 // DebugLinkDecision.button, protobuf field 1, varint.
 const BUTTON_TAG: u8 = 0x08;
@@ -26,23 +24,27 @@ pub enum DebugButton {
 }
 
 pub fn button_reports(button: DebugButton) -> Vec<[u8; REPORT_SIZE]> {
-    decision_reports(&[BUTTON_TAG, button as u8])
+    decision_reports(&[BUTTON_TAG, button as u8]).collect()
 }
 
 pub fn input_reports(text: &str) -> Vec<[u8; REPORT_SIZE]> {
+    decision_reports(input_payload(text, &mut [0; 2 + MAX_SINGLE_BYTE_LEN])).collect()
+}
+
+fn input_payload<'a>(text: &str, buffer: &'a mut [u8; 2 + MAX_SINGLE_BYTE_LEN]) -> &'a [u8] {
     assert!(
         text.len() <= MAX_SINGLE_BYTE_LEN,
         "debuglink input must fit a single-byte protobuf length"
     );
-    let mut payload = Vec::with_capacity(2 + text.len());
-    payload.push(INPUT_TAG);
-    payload.push(text.len() as u8);
-    payload.extend_from_slice(text.as_bytes());
-    decision_reports(&payload)
+    buffer[0] = INPUT_TAG;
+    buffer[1] = text.len() as u8;
+    let payload = &mut buffer[..2 + text.len()];
+    payload[2..].copy_from_slice(text.as_bytes());
+    payload
 }
 
-fn send_sync(socket: &StdUdpSocket, reports: Vec<[u8; REPORT_SIZE]>) -> io::Result<()> {
-    for report in reports {
+fn send_sync(socket: &StdUdpSocket, payload: &[u8]) -> io::Result<()> {
+    for report in decision_reports(payload) {
         socket.send(&report)?;
     }
     Ok(())
@@ -53,36 +55,30 @@ pub fn drive_model_t_recovery(pin: &str, mnemonic: &str) -> io::Result<()> {
     let key = Duration::from_millis(350);
     let socket = StdUdpSocket::bind("127.0.0.1:0")?;
     socket.connect(DEFAULT_DEBUGLINK_ADDR)?;
+    let yes = [BUTTON_TAG, DebugButton::Yes as u8];
+    let mut buffer = [0; 2 + MAX_SINGLE_BYTE_LEN];
 
     std::thread::sleep(screen);
-    send_sync(&socket, button_reports(DebugButton::Yes))?;
+    send_sync(&socket, &yes)?;
     std::thread::sleep(screen);
-    send_sync(&socket, input_reports(pin))?;
+    send_sync(&socket, input_payload(pin, &mut buffer))?;
     std::thread::sleep(screen);
-    send_sync(&socket, input_reports(pin))?;
+    send_sync(&socket, input_payload(pin, &mut buffer))?;
     std::thread::sleep(screen);
-    send_sync(&socket, input_reports("12"))?;
+    send_sync(&socket, input_payload("12", &mut buffer))?;
     std::thread::sleep(screen);
-    send_sync(&socket, button_reports(DebugButton::Yes))?;
+    send_sync(&socket, &yes)?;
     std::thread::sleep(screen);
     for word in mnemonic.split_whitespace() {
-        send_sync(&socket, input_reports(word))?;
+        send_sync(&socket, input_payload(word, &mut buffer))?;
         std::thread::sleep(key);
     }
     std::thread::sleep(screen);
-    send_sync(&socket, button_reports(DebugButton::Yes))
+    send_sync(&socket, &yes)
 }
 
-fn decision_reports(payload: &[u8]) -> Vec<[u8; REPORT_SIZE]> {
-    api::frame(DECISION, payload)
-        .chunks(CHUNK_SIZE)
-        .map(|chunk| {
-            let mut report = [0u8; REPORT_SIZE];
-            report[0] = REPORT_PREFIX;
-            report[1..1 + chunk.len()].copy_from_slice(chunk);
-            report
-        })
-        .collect()
+fn decision_reports(payload: &[u8]) -> impl Iterator<Item = [u8; REPORT_SIZE]> + '_ {
+    encode_v1(DECISION, payload).expect("debuglink decision payload fits the wire format")
 }
 
 pub struct DebugLink {
@@ -98,19 +94,20 @@ impl DebugLink {
         Ok(Self { socket })
     }
 
-    async fn send_reports(&self, reports: Vec<[u8; REPORT_SIZE]>) -> io::Result<()> {
-        for report in reports {
+    async fn send(&self, payload: &[u8]) -> io::Result<()> {
+        for report in decision_reports(payload) {
             self.socket.send(&report).await?;
         }
         Ok(())
     }
 
     async fn decide(&self, button: DebugButton) -> io::Result<()> {
-        self.send_reports(button_reports(button)).await
+        self.send(&[BUTTON_TAG, button as u8]).await
     }
 
     pub async fn input(&self, text: &str) -> io::Result<()> {
-        self.send_reports(input_reports(text)).await
+        self.send(input_payload(text, &mut [0; 2 + MAX_SINGLE_BYTE_LEN]))
+            .await
     }
 
     pub async fn confirm(&self) -> io::Result<()> {
@@ -129,5 +126,26 @@ impl DebugLink {
             tokio::time::sleep(every).await;
             let _ = self.decide(DebugButton::No).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_reports_keep_wire_tags_and_count_utf8_bytes() {
+        let yes = button_reports(DebugButton::Yes);
+        assert_eq!(yes.len(), 1);
+        assert_eq!(&yes[0][..11], b"\x3f##\x00\x64\x00\x00\x00\x02\x08\x01");
+        assert!(yes[0][11..].iter().all(|&byte| byte == 0));
+
+        let input = "λ".repeat(27);
+        let reports = input_reports(&input);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(&reports[0][..11], b"\x3f##\x00\x64\x00\x00\x00\x38\x1a\x36");
+        assert_eq!(&reports[0][11..], &input.as_bytes()[..53]);
+        assert_eq!(&reports[1][..2], &[0x3f, input.as_bytes()[53]]);
+        assert!(reports[1][2..].iter().all(|&byte| byte == 0));
     }
 }

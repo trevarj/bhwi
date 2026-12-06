@@ -5,6 +5,10 @@ Trezor protocol-v1 framing and transport. Hardware access uses HID
 `2b24:0001/ff00` or WebUSB `2b24:0002`; the emulator uses UDP
 `127.0.0.1:11044` and its debug link uses UDP `127.0.0.1:11045`.
 
+The shared engine uses `trezor-client` for the Trezor-compatible wire messages
+and report codec. KeepKey-specific schemas, including character-cipher recovery
+and legacy passphrase entry, remain in BHWI.
+
 ## Pinned upstreams
 
 The flake locks every source needed to build and test the emulator:

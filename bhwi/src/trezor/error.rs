@@ -5,11 +5,10 @@
 pub enum TrezorError {
     /// Protobuf decoding failure.
     #[error("protobuf decode error: {0}")]
-    Decode(
-        /// Protobuf decoder error.
-        #[from]
-        prost::DecodeError,
-    ),
+    Decode(String),
+    /// Protobuf encoding failure.
+    #[error("protobuf encode error: {0}")]
+    Encode(String),
     /// Invalid or incomplete message framing.
     #[error("malformed device message frame")]
     MalformedFrame,

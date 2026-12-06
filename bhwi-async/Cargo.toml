@@ -14,10 +14,10 @@ default = ["bitbox", "coldcard", "jade", "keepkey", "ledger", "specter", "trezor
 bitbox = ["bhwi/bitbox"]
 coldcard = ["bhwi/coldcard"]
 jade = ["bhwi/jade", "serde_cbor"]
-keepkey = ["bhwi/keepkey"]
+keepkey = ["bhwi/keepkey", "dep:trezor-client"]
 ledger = ["bhwi/ledger"]
 specter = ["bhwi/specter"]
-trezor = ["bhwi/trezor"]
+trezor = ["bhwi/trezor", "dep:trezor-client"]
 host-entropy = ["dep:rand_core"]
 
 [dependencies]
@@ -26,6 +26,7 @@ bhwi.workspace = true
 rand_core = { workspace = true, features = ["getrandom"], optional = true }
 serde_cbor = { workspace = true, optional = true }
 thiserror.workspace = true
+trezor-client = { workspace = true, optional = true }
 
 byteorder = "1.5"
 

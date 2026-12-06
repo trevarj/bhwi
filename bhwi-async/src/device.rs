@@ -1425,23 +1425,19 @@ mod tests {
     }
 
     #[cfg(feature = "trezor")]
-    fn trezor_reply(
-        message_type: bhwi::trezor::api::MessageType,
-        payload: &[u8],
-    ) -> Result<Vec<u8>, std::io::Error> {
-        Ok(bhwi::trezor::api::frame(message_type as u16, payload))
+    fn trezor_reply(message_type: u16, payload: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        Ok(trezor_client::protocol::frame(message_type, payload).expect("valid Trezor fixture"))
     }
 
     #[cfg(feature = "trezor")]
     #[test]
     fn a_trezor_failure_keeps_its_kind_code_and_message() {
-        use bhwi::trezor::{TrezorError, api::MessageType};
+        use bhwi::trezor::TrezorError;
 
-        // `Failure`: field 1 is the code (7, PIN invalid), field 2 the message.
+        // `Failure` (3): field 1 is the code (7, PIN invalid), field 2 the message.
         let mut failure = vec![0x08, 0x07, 0x12, 0x0b];
         failure.extend_from_slice(b"PIN invalid");
-        let mut trezor =
-            crate::Trezor::new(Replies::new([trezor_reply(MessageType::Failure, &failure)]));
+        let mut trezor = crate::Trezor::new(Replies::new([trezor_reply(3, &failure)]));
 
         let error = block_on(HWIDevice::get_master_fingerprint(&mut trezor))
             .expect_err("the device reports a failure");
@@ -1524,13 +1520,12 @@ mod tests {
             _: Option<&PairingCodePrompt>,
             _: Option<&HostInteractionFactory>,
         ) -> Result<Device, Self::Error> {
-            use bhwi::trezor::api::MessageType;
-            // `Failure`: field 1 is the code (4, action cancelled), field 2 the message.
+            // `Failure` (3): field 1 is the code (4, action cancelled), field 2 the message.
             let mut failure = vec![0x08, 0x04, 0x12, 0x18];
             failure.extend_from_slice(b"Action cancelled by user");
             let replies = Replies::new([
-                trezor_reply(MessageType::Features, &[]),
-                trezor_reply(MessageType::Failure, &failure),
+                trezor_reply(17, &[]), // Features
+                trezor_reply(3, &failure),
             ]);
             Ok(Device::new(
                 &candidate.name,

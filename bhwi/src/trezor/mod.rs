@@ -4,11 +4,8 @@
 //! Setup and restore require caller-supplied management context; the common
 //! setup adapter does not use the backup-passphrase option.
 
-pub mod api;
 pub mod error;
 pub mod interpreter;
-/// Generated Trezor protobuf messages.
-pub mod proto;
 
 use crate::device::DeviceId;
 
@@ -47,6 +44,23 @@ pub use interpreter::{
     TrezorCommand, TrezorDeviceInfo, TrezorInterpreter, TrezorMultisigAddress,
     TrezorMultisigAddressType, TrezorResponse,
 };
+
+/// Address script requested from a Trezor or KeepKey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrezorInputScriptType {
+    /// Legacy pay-to-public-key-hash.
+    SpendAddress,
+    /// Legacy multisignature.
+    SpendMultisig,
+    /// Externally owned input.
+    External,
+    /// Native SegWit.
+    SpendWitness,
+    /// P2SH-wrapped SegWit.
+    SpendP2shWitness,
+    /// Taproot key path.
+    SpendTaproot,
+}
 
 /// External data needed by Trezor management commands while keeping the interpreter sans-I/O.
 #[derive(Clone, Debug)]

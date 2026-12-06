@@ -136,7 +136,9 @@ impl From<TrezorError> for Error {
 
 pub(super) fn engine_error(e: TrezorError, device_code: fn(i32) -> DeviceCode) -> Error {
     match e {
-        TrezorError::Decode(err) => Error::new(ErrorKind::Serialization, err.to_string()),
+        TrezorError::Decode(err) | TrezorError::Encode(err) => {
+            Error::new(ErrorKind::Serialization, err)
+        }
         TrezorError::MalformedFrame => {
             Error::new(ErrorKind::Serialization, "malformed device message frame")
         }
@@ -178,12 +180,13 @@ pub(super) fn engine_error(e: TrezorError, device_code: fn(i32) -> DeviceCode) -
 }
 
 fn failure_kind(code: i32) -> ErrorKind {
-    use crate::trezor::proto::common::failure::FailureType;
-    match FailureType::try_from(code) {
-        Ok(FailureType::FailurePinExpected) => ErrorKind::Locked,
-        Ok(FailureType::FailurePinInvalid) => ErrorKind::WrongPin,
-        Ok(FailureType::FailureNotInitialized) => ErrorKind::NotInitialized,
-        Ok(FailureType::FailureFirmwareError) => ErrorKind::DeviceFailure,
+    use protobuf::Enum;
+    use trezor_client::protos::failure::FailureType;
+    match FailureType::from_i32(code) {
+        Some(FailureType::Failure_PinExpected) => ErrorKind::Locked,
+        Some(FailureType::Failure_PinInvalid) => ErrorKind::WrongPin,
+        Some(FailureType::Failure_NotInitialized) => ErrorKind::NotInitialized,
+        Some(FailureType::Failure_FirmwareError) => ErrorKind::DeviceFailure,
         _ => ErrorKind::Other,
     }
 }

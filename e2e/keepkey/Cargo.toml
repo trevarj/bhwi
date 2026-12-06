@@ -11,6 +11,7 @@ bhwi = { workspace = true, features = ["keepkey"] }
 bhwi-async = { workspace = true, features = ["keepkey"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 prost = "=0.13.5"
+trezor-client.workspace = true
 
 [dev-dependencies]
 bhwi-async-transport = { workspace = true, default-features = false, features = ["keepkey"] }

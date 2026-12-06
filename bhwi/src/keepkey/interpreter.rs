@@ -5,19 +5,19 @@ use core::marker::PhantomData;
 use bitcoin::Network;
 use bitcoin::bip32::Fingerprint;
 use bitcoin::psbt::Psbt;
-use prost::Message;
+use trezor_client::protos as pb;
 
 use crate::Interpreter;
 use crate::common::HostRequest;
 use crate::keepkey::{KEEPKEY_LOCKED, KeepKeyError, api, proto};
 use crate::miniscript::descriptor::DescriptorPublicKey;
 use crate::passphrase::HostPassphrase;
+use crate::trezor::TrezorInputScriptType;
 use crate::trezor::error::TrezorError;
 use crate::trezor::interpreter::{
     DeviceFeatures, Engine, EngineCommand, EngineTransmit, Profile, RestoreCtx, SetupCtx,
     TrezorMultisigAddress, TrezorResponse,
 };
-use crate::trezor::proto::{bitcoin as btc, common as pb};
 
 /// A KeepKey command using the session's selected network.
 pub enum KeepKeyCommand {
@@ -44,7 +44,7 @@ pub enum KeepKeyCommand {
         /// Whether to display the address on the device.
         display: bool,
         /// Script type selected for the address.
-        script_type: btc::InputScriptType,
+        script_type: TrezorInputScriptType,
     },
     /// Displays a concrete multisig address.
     GetMultisigAddress(
@@ -151,7 +151,7 @@ impl Profile for KeepKeyProfile {
     /// `compute_address` fails, answered as Failure_Other "Can't encode address".
     const KEY_MISMATCH_FAILURES: &'static [i32] = &[9];
     fn pin_failure_needs_features(failure: &pb::Failure) -> bool {
-        failure.code == Some(pb::failure::FailureType::FailureUnexpectedMessage as i32)
+        failure.code == Some(pb::failure::FailureType::Failure_UnexpectedMessage.into())
     }
 
     fn coin_name(network: Network) -> String {
@@ -164,7 +164,7 @@ impl Profile for KeepKeyProfile {
     }
 
     fn decode_features(payload: &[u8]) -> Result<DeviceFeatures, TrezorError> {
-        let features = proto::Features::decode(payload)?;
+        let features = api::decode::<proto::Features>(payload)?;
         if !features
             .vendor
             .as_deref()
@@ -191,37 +191,38 @@ impl Profile for KeepKeyProfile {
     fn get_public_key(
         address_n: Vec<u32>,
         show_display: bool,
-        _script_type: btc::InputScriptType,
+        _script_type: pb::InputScriptType,
         coin_name: String,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, TrezorError> {
         api::get_public_key(address_n, show_display, coin_name)
     }
 
-    fn sign_message(address_n: Vec<u32>, message: Vec<u8>, coin_name: String) -> Vec<u8> {
+    fn sign_message(
+        address_n: Vec<u32>,
+        message: Vec<u8>,
+        coin_name: String,
+    ) -> Result<Vec<u8>, TrezorError> {
         api::sign_message(address_n, message, coin_name)
     }
 
-    fn passphrase_ack(_on_device: bool, passphrase: &str) -> Vec<u8> {
+    fn passphrase_ack(_on_device: bool, passphrase: &str) -> Result<Vec<u8>, TrezorError> {
         api::passphrase_ack_from_host(passphrase)
     }
 
     fn reset_device(_features: &DeviceFeatures, context: SetupCtx) -> Result<Vec<u8>, TrezorError> {
-        Ok(api::reset_device(
-            context.passphrase_protection,
-            context.label,
-        ))
+        api::reset_device(context.passphrase_protection, context.label)
     }
 
     fn recovery_device(
         _features: &DeviceFeatures,
         context: RestoreCtx,
     ) -> Result<Vec<u8>, TrezorError> {
-        Ok(api::recovery_device(
+        api::recovery_device(
             context.word_count,
             context.passphrase_protection,
             context.label,
             context.u2f_counter,
-        ))
+        )
     }
 
     fn locked_message() -> &'static str {
@@ -231,7 +232,7 @@ impl Profile for KeepKeyProfile {
     fn validate_command(command: &EngineCommand) -> Result<(), TrezorError> {
         match command {
             EngineCommand::GetAddress {
-                script_type: btc::InputScriptType::Spendtaproot,
+                script_type: TrezorInputScriptType::SpendTaproot,
                 ..
             } => Err(TrezorError::UnsupportedDisplayAddress(
                 "KeepKey does not support Taproot address display",
@@ -260,7 +261,7 @@ impl Profile for KeepKeyProfile {
     }
 
     fn decode_character_request(payload: &[u8]) -> Result<HostRequest, TrezorError> {
-        let request = proto::CharacterRequest::decode(payload)?;
+        let request = api::decode::<proto::CharacterRequest>(payload)?;
         Ok(HostRequest::RecoveryCharacter {
             word_position: request.word_pos,
             character_position: request.character_pos,
@@ -268,7 +269,7 @@ impl Profile for KeepKeyProfile {
     }
 
     fn character_ack(value: u8) -> Result<Vec<u8>, TrezorError> {
-        Ok(api::character_ack(value))
+        api::character_ack(value)
     }
 }
 
@@ -391,15 +392,26 @@ mod tests {
         MultisigAddressType, MultisigDisplayAddress, Recipient, Response, Transmit,
     };
     use crate::keepkey::ManagementContext;
-    use crate::trezor::proto::{common as pb, management as mgmt};
     use bitcoin::absolute::LockTime;
     use bitcoin::transaction::Version;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use pb::pin_matrix_request::PinMatrixRequestType::{
+        PinMatrixRequestType_Current as Current, PinMatrixRequestType_NewFirst as NewFirst,
+        PinMatrixRequestType_NewSecond as NewSecond,
+    };
+    use pb::tx_request::RequestType;
+    use prost::Message as _;
+    use protobuf::{Message as _, MessageField};
+    use trezor_client::{TrezorMessage, protocol};
 
     type Interp = KeepKeyInterpreter<Command, Transmit, Response, Error>;
 
-    fn framed<M: Message>(message_type: api::MessageType, message: &M) -> Vec<u8> {
-        api::frame(message_type as u16, &message.encode_to_vec())
+    fn framed<M: TrezorMessage>(message: &M) -> Vec<u8> {
+        protocol::encode_message(message).unwrap()
+    }
+
+    fn keepkey_frame(message_type: api::MessageType, message: &impl prost::Message) -> Vec<u8> {
+        protocol::frame(message_type as u16, &message.encode_to_vec()).unwrap()
     }
 
     fn features() -> proto::Features {
@@ -420,7 +432,8 @@ mod tests {
 
     fn device_frame(transmit: Transmit) -> (u16, Vec<u8>) {
         assert!(matches!(transmit.recipient, Recipient::Device));
-        api::parse_frame(&transmit.payload).unwrap()
+        let (kind, payload) = protocol::parse_frame(&transmit.payload).unwrap();
+        (kind, payload.to_vec())
     }
 
     fn host_request(transmit: Transmit) -> common::HostRequest {
@@ -434,34 +447,31 @@ mod tests {
         }
     }
 
-    fn pin_request(kind: i32) -> Vec<u8> {
-        framed(
-            api::MessageType::PinMatrixRequest,
-            &pb::PinMatrixRequest { r#type: Some(kind) },
-        )
+    fn pin_request(kind: pb::pin_matrix_request::PinMatrixRequestType) -> Vec<u8> {
+        framed(&pb::PinMatrixRequest {
+            type_: Some(kind.into()),
+            ..Default::default()
+        })
     }
 
     fn success() -> Vec<u8> {
-        framed(api::MessageType::Success, &pb::Success::default())
+        framed(&pb::Success::new())
     }
 
     fn master_public_key(fingerprint: u32) -> Vec<u8> {
-        framed(
-            api::MessageType::PublicKey,
-            &btc::PublicKey {
-                node: pb::HdNodeType {
-                    depth: 0,
-                    fingerprint: 0,
-                    child_num: 0,
-                    chain_code: vec![0; 32],
-                    private_key: None,
-                    public_key: vec![0; 33],
-                },
-                xpub: String::new(),
-                root_fingerprint: Some(fingerprint),
-                descriptor: None,
-            },
-        )
+        framed(&pb::PublicKey {
+            node: MessageField::some(pb::HDNodeType {
+                depth: Some(0),
+                fingerprint: Some(0),
+                child_num: Some(0),
+                chain_code: Some(vec![0; 32]),
+                public_key: Some(vec![0; 33]),
+                ..Default::default()
+            }),
+            xpub: Some(String::new()),
+            root_fingerprint: Some(fingerprint),
+            ..Default::default()
+        })
     }
 
     #[test]
@@ -470,7 +480,7 @@ mod tests {
         interp.start(Command::GetVersion).unwrap();
         assert!(
             interp
-                .exchange(framed(api::MessageType::Features, &features()))
+                .exchange(keepkey_frame(api::MessageType::Features, &features()))
                 .unwrap()
                 .is_none()
         );
@@ -491,7 +501,7 @@ mod tests {
         cached.pin_cached = Some(true);
         assert!(
             unlocked
-                .exchange(framed(api::MessageType::Features, &cached))
+                .exchange(keepkey_frame(api::MessageType::Features, &cached))
                 .unwrap()
                 .is_none()
         );
@@ -505,15 +515,28 @@ mod tests {
         let mut wrong = features();
         wrong.vendor = Some("trezor.io".into());
         assert!(matches!(
-            bad.exchange(framed(api::MessageType::Features, &wrong)),
+            bad.exchange(keepkey_frame(api::MessageType::Features, &wrong)),
             Err(e) if e.kind() == ErrorKind::InvalidInput
                 && e.message() == "device features vendor is not KeepKey"
         ));
     }
 
     #[test]
+    fn malformed_local_and_shared_messages_are_serialization_errors() {
+        for kind in [api::MessageType::Features, api::MessageType::Failure] {
+            let mut interp = Interp::default();
+            interp.start(Command::GetVersion).unwrap();
+            let frame = protocol::frame(kind as u16, &[0x80]).unwrap();
+            assert!(matches!(
+                interp.exchange(frame),
+                Err(e) if e.kind() == ErrorKind::Serialization
+            ));
+        }
+    }
+
+    #[test]
     fn non_mainnet_xpub_uses_testnet_spendaddress_without_trezor_field_six() {
-        let mut interp = Interp::default().with_network(Network::Regtest);
+        let mut interp = Interp::default().with_network(Network::Signet);
         let transmit = interp
             .start(Command::GetXpub {
                 path: "m/86'/1'/0'".parse().unwrap(),
@@ -522,13 +545,29 @@ mod tests {
             .unwrap();
         let (kind, payload) = device_frame(transmit);
         assert_eq!(kind, api::MessageType::GetPublicKey as u16);
-        let request = btc::GetPublicKey::decode(payload.as_slice()).unwrap();
+        let request = pb::GetPublicKey::parse_from_bytes(&payload).unwrap();
         assert_eq!(request.coin_name.as_deref(), Some("Testnet"));
+        assert_eq!(request.show_display, Some(false));
+        assert_eq!(request.address_n, [0x8000_0056, 0x8000_0001, 0x8000_0000]);
         assert_eq!(
             request.script_type,
-            Some(btc::InputScriptType::Spendaddress as i32)
+            Some(pb::InputScriptType::SPENDADDRESS.into())
         );
         assert_eq!(request.ignore_xpub_magic, None);
+    }
+
+    #[test]
+    fn keepkey_answers_passphrase_requests_with_legacy_host_text_only() {
+        let mut interp =
+            Interp::default().with_passphrase(Some(HostPassphrase::new("\u{e9}".into())));
+        interp.start(Command::GetMasterFingerprint).unwrap();
+        let transmit = interp
+            .exchange(framed(&pb::PassphraseRequest::new()))
+            .unwrap()
+            .unwrap();
+        let (kind, payload) = device_frame(transmit);
+        assert_eq!(kind, api::MessageType::PassphraseAck as u16);
+        assert_eq!(payload.as_slice(), b"\x0a\x03e\xcc\x81");
     }
 
     #[test]
@@ -539,10 +578,7 @@ mod tests {
         let mut interp = Interp::default().with_passphrase(Some(passphrase));
         interp.start(Command::GetMasterFingerprint).unwrap();
         let transmit = interp
-            .exchange(framed(
-                api::MessageType::PassphraseRequest,
-                &pb::PassphraseRequest::default(),
-            ))
+            .exchange(framed(&pb::PassphraseRequest::new()))
             .unwrap()
             .unwrap();
         let (kind, _) = device_frame(transmit);
@@ -565,7 +601,7 @@ mod tests {
             ))
             .unwrap();
         let reset = interp
-            .exchange(framed(api::MessageType::Features, &features()))
+            .exchange(keepkey_frame(api::MessageType::Features, &features()))
             .unwrap()
             .unwrap();
         let (kind, payload) = device_frame(reset);
@@ -574,18 +610,12 @@ mod tests {
         assert_eq!(reset.strength, Some(128));
         assert_eq!(reset.label.as_deref(), Some("new"));
 
-        for (raw_kind, expected) in [
-            (
-                pb::pin_matrix_request::PinMatrixRequestType::NewFirst as i32,
-                common::PinMatrixRequestKind::NewFirst,
-            ),
-            (
-                pb::pin_matrix_request::PinMatrixRequestType::NewSecond as i32,
-                common::PinMatrixRequestKind::NewSecond,
-            ),
+        for (request_kind, expected) in [
+            (NewFirst, common::PinMatrixRequestKind::NewFirst),
+            (NewSecond, common::PinMatrixRequestKind::NewSecond),
         ] {
             let transmit = interp
-                .exchange(pin_request(raw_kind))
+                .exchange(pin_request(request_kind))
                 .unwrap()
                 .expect("host PIN request");
             let request = host_request(transmit);
@@ -597,32 +627,30 @@ mod tests {
             let (kind, payload) = device_frame(ack);
             assert_eq!(kind, api::MessageType::PinMatrixAck as u16);
             assert_eq!(
-                pb::PinMatrixAck::decode(payload.as_slice()).unwrap().pin,
-                "1234"
+                pb::PinMatrixAck::parse_from_bytes(&payload)
+                    .unwrap()
+                    .pin
+                    .as_deref(),
+                Some("1234")
             );
         }
 
         let entropy_ack = interp
-            .exchange(framed(
-                api::MessageType::EntropyRequest,
-                &mgmt::EntropyRequest::default(),
-            ))
+            .exchange(framed(&pb::EntropyRequest::new()))
             .unwrap()
             .unwrap();
         let (kind, payload) = device_frame(entropy_ack);
         assert_eq!(kind, api::MessageType::EntropyAck as u16);
         assert_eq!(
-            mgmt::EntropyAck::decode(payload.as_slice())
+            pb::EntropyAck::parse_from_bytes(&payload)
                 .unwrap()
-                .entropy,
-            entropy
+                .entropy
+                .as_deref(),
+            Some(entropy.as_slice())
         );
 
         let button = interp
-            .exchange(framed(
-                api::MessageType::ButtonRequest,
-                &pb::ButtonRequest::default(),
-            ))
+            .exchange(framed(&pb::ButtonRequest::new()))
             .unwrap()
             .unwrap();
         assert_eq!(device_frame(button).0, api::MessageType::ButtonAck as u16);
@@ -648,7 +676,7 @@ mod tests {
             ))
             .unwrap();
         let recovery = interp
-            .exchange(framed(api::MessageType::Features, &features()))
+            .exchange(keepkey_frame(api::MessageType::Features, &features()))
             .unwrap()
             .unwrap();
         let (kind, payload) = device_frame(recovery);
@@ -657,14 +685,7 @@ mod tests {
         assert_eq!(recovery.use_character_cipher, Some(true));
         assert_eq!(recovery.u2f_counter, Some(9));
 
-        let request = host_request(
-            interp
-                .exchange(pin_request(
-                    pb::pin_matrix_request::PinMatrixRequestType::NewFirst as i32,
-                ))
-                .unwrap()
-                .unwrap(),
-        );
+        let request = host_request(interp.exchange(pin_request(NewFirst)).unwrap().unwrap());
         let ack = HostResponse::PinPositions("12".into())
             .into_bytes_for(&request)
             .unwrap();
@@ -674,10 +695,7 @@ mod tests {
         );
 
         let reminder = interp
-            .exchange(framed(
-                api::MessageType::ButtonRequest,
-                &pb::ButtonRequest::default(),
-            ))
+            .exchange(framed(&pb::ButtonRequest::new()))
             .unwrap()
             .unwrap();
         assert_eq!(device_frame(reminder).0, api::MessageType::ButtonAck as u16);
@@ -698,7 +716,7 @@ mod tests {
         for (word, character, response, expected_character, delete, done) in cases {
             let mut request = host_request(
                 interp
-                    .exchange(framed(
+                    .exchange(keepkey_frame(
                         api::MessageType::CharacterRequest,
                         &proto::CharacterRequest {
                             word_pos: word,
@@ -723,7 +741,7 @@ mod tests {
                 ));
                 request = host_request(
                     interp
-                        .exchange(framed(
+                        .exchange(keepkey_frame(
                             api::MessageType::CharacterRequest,
                             &proto::CharacterRequest {
                                 word_pos: word,
@@ -755,32 +773,27 @@ mod tests {
         let mut interp = Interp::default();
         interp.start(Command::TogglePassphrase).unwrap();
         let apply = interp
-            .exchange(framed(api::MessageType::Features, &features()))
+            .exchange(keepkey_frame(api::MessageType::Features, &features()))
             .unwrap()
             .unwrap();
+        let (kind, payload) = device_frame(apply);
+        assert_eq!(kind, api::MessageType::ApplySettings as u16);
         assert_eq!(
-            device_frame(apply).0,
-            api::MessageType::ApplySettings as u16
+            pb::ApplySettings::parse_from_bytes(&payload).unwrap(),
+            pb::ApplySettings {
+                use_passphrase: Some(false),
+                ..Default::default()
+            }
         );
         let confirmation = interp
-            .exchange(framed(
-                api::MessageType::ButtonRequest,
-                &pb::ButtonRequest::default(),
-            ))
+            .exchange(framed(&pb::ButtonRequest::new()))
             .unwrap()
             .unwrap();
         assert_eq!(
             device_frame(confirmation).0,
             api::MessageType::ButtonAck as u16
         );
-        assert!(
-            interp
-                .exchange(pin_request(
-                    pb::pin_matrix_request::PinMatrixRequestType::Current as i32,
-                ))
-                .unwrap()
-                .is_none()
-        );
+        assert!(interp.exchange(pin_request(Current)).unwrap().is_none());
         assert!(matches!(
             interp.end().unwrap(),
             Response::DeviceAction(true)
@@ -792,25 +805,18 @@ mod tests {
         let mut prompt = Interp::default();
         prompt.start(Command::PromptPin).unwrap();
         let request = prompt
-            .exchange(framed(api::MessageType::Features, &features()))
+            .exchange(keepkey_frame(api::MessageType::Features, &features()))
             .unwrap()
             .unwrap();
         let (kind, payload) = device_frame(request);
         assert_eq!(kind, api::MessageType::GetPublicKey as u16);
         assert_eq!(
-            btc::GetPublicKey::decode(payload.as_slice())
+            pb::GetPublicKey::parse_from_bytes(&payload)
                 .unwrap()
                 .script_type,
-            Some(btc::InputScriptType::Spendaddress as i32)
+            Some(pb::InputScriptType::SPENDADDRESS.into())
         );
-        assert!(
-            prompt
-                .exchange(pin_request(
-                    pb::pin_matrix_request::PinMatrixRequestType::Current as i32,
-                ))
-                .unwrap()
-                .is_none()
-        );
+        assert!(prompt.exchange(pin_request(Current)).unwrap().is_none());
         assert!(matches!(
             prompt.end().unwrap(),
             Response::DeviceAction(true)
@@ -825,17 +831,18 @@ mod tests {
         let (kind, payload) = device_frame(ack);
         assert_eq!(kind, api::MessageType::PinMatrixAck as u16);
         assert_eq!(
-            pb::PinMatrixAck::decode(payload.as_slice()).unwrap().pin,
-            "123"
+            pb::PinMatrixAck::parse_from_bytes(&payload)
+                .unwrap()
+                .pin
+                .as_deref(),
+            Some("123")
         );
         assert!(matches!(
-            send.exchange(framed(
-                api::MessageType::Failure,
-                &pb::Failure {
-                    code: Some(pb::failure::FailureType::FailurePinInvalid as i32),
-                    message: Some("bad pin".into()),
-                },
-            )),
+            send.exchange(framed(&pb::Failure {
+                code: Some(pb::failure::FailureType::Failure_PinInvalid.into()),
+                message: Some("bad pin".into()),
+                ..Default::default()
+            })),
             Err(e) if e.kind() == ErrorKind::WrongPin
                 && e.device_code() == Some(DeviceCode::KeepKey(7))
                 && e.message() == "bad pin"
@@ -846,19 +853,14 @@ mod tests {
     fn unexpected_pin_request_cancels_with_keepkey_locked_text() {
         let mut interp = Interp::default();
         interp.start(Command::GetMasterFingerprint).unwrap();
-        let cancel = interp
-            .exchange(pin_request(
-                pb::pin_matrix_request::PinMatrixRequestType::Current as i32,
-            ))
-            .unwrap()
-            .unwrap();
+        let cancel = interp.exchange(pin_request(Current)).unwrap().unwrap();
         assert_eq!(device_frame(cancel).0, api::MessageType::Cancel as u16);
         let failure = pb::Failure {
-            code: Some(pb::failure::FailureType::FailureActionCancelled as i32),
-            message: None,
+            code: Some(pb::failure::FailureType::Failure_ActionCancelled.into()),
+            ..Default::default()
         };
         assert!(matches!(
-            interp.exchange(framed(api::MessageType::Failure, &failure)),
+            interp.exchange(framed(&failure)),
             Err(e) if e.kind() == ErrorKind::Locked && e.message() == KEEPKEY_LOCKED
         ));
     }
@@ -961,13 +963,10 @@ mod tests {
             .0,
             api::MessageType::SignTx as u16
         );
-        let output_ack = tx_ack(
-            &mut output,
-            request(btc::tx_request::RequestType::Txoutput, 0, None),
-        );
+        let output_ack = tx_ack(&mut output, request(RequestType::TXOUTPUT, 0, None));
         assert_eq!(
             output_ack.outputs[0].script_type,
-            Some(btc::OutputScriptType::Paytoaddress as i32)
+            Some(pb::OutputScriptType::PAYTOADDRESS.into())
         );
         assert!(
             output_ack.outputs[0]
@@ -1038,15 +1037,15 @@ mod tests {
         for (address_format, expected) in [
             (
                 bitcoin::address::AddressType::P2pkh,
-                btc::InputScriptType::Spendaddress,
+                pb::InputScriptType::SPENDADDRESS,
             ),
             (
                 bitcoin::address::AddressType::P2sh,
-                btc::InputScriptType::Spendp2shwitness,
+                pb::InputScriptType::SPENDP2SHWITNESS,
             ),
             (
                 bitcoin::address::AddressType::P2wpkh,
-                btc::InputScriptType::Spendwitness,
+                pb::InputScriptType::SPENDWITNESS,
             ),
         ] {
             let transmit = Interp::default()
@@ -1062,10 +1061,10 @@ mod tests {
             let (kind, payload) = device_frame(transmit);
             assert_eq!(kind, api::MessageType::GetAddress as u16);
             assert_eq!(
-                btc::GetAddress::decode(payload.as_slice())
+                pb::GetAddress::parse_from_bytes(&payload)
                     .unwrap()
                     .script_type,
-                Some(expected as i32)
+                Some(expected.into())
             );
         }
     }
@@ -1109,13 +1108,13 @@ mod tests {
         for (address_type, expected) in [
             (
                 MultisigAddressType::Legacy,
-                btc::InputScriptType::Spendmultisig,
+                pb::InputScriptType::SPENDMULTISIG,
             ),
             (
                 MultisigAddressType::ShWit,
-                btc::InputScriptType::Spendp2shwitness,
+                pb::InputScriptType::SPENDP2SHWITNESS,
             ),
-            (MultisigAddressType::Wit, btc::InputScriptType::Spendwitness),
+            (MultisigAddressType::Wit, pb::InputScriptType::SPENDWITNESS),
         ] {
             let (kind, payload) = device_frame(
                 Interp::default()
@@ -1124,10 +1123,10 @@ mod tests {
             );
             assert_eq!(kind, api::MessageType::GetAddress as u16);
             assert_eq!(
-                btc::GetAddress::decode(payload.as_slice())
+                pb::GetAddress::parse_from_bytes(&payload)
                     .unwrap()
                     .script_type,
-                Some(expected as i32)
+                Some(expected.into())
             );
         }
         let xpub = Command::DisplayAddress(
@@ -1154,11 +1153,11 @@ mod tests {
         let mut interp = Interp::default();
         interp.start(bare_multisig(true)).unwrap();
         let failure = pb::Failure {
-            code: Some(pb::failure::FailureType::FailureActionCancelled as i32),
-            message: None,
+            code: Some(pb::failure::FailureType::Failure_ActionCancelled.into()),
+            ..Default::default()
         };
         assert!(matches!(
-            interp.exchange(framed(api::MessageType::Failure, &failure)),
+            interp.exchange(framed(&failure)),
             Err(e) if e.kind() == ErrorKind::UserCancelled
         ));
     }
@@ -1180,30 +1179,23 @@ mod tests {
         }
     }
 
-    fn request(
-        request_type: btc::tx_request::RequestType,
-        index: u32,
-        tx_hash: Option<Vec<u8>>,
-    ) -> Vec<u8> {
-        framed(
-            api::MessageType::TxRequest,
-            &btc::TxRequest {
-                request_type: Some(request_type as i32),
-                details: Some(btc::tx_request::TxRequestDetailsType {
-                    request_index: Some(index),
-                    tx_hash,
-                    ..Default::default()
-                }),
+    fn request(request_type: RequestType, index: u32, tx_hash: Option<Vec<u8>>) -> Vec<u8> {
+        framed(&pb::TxRequest {
+            request_type: Some(request_type.into()),
+            details: MessageField::some(pb::tx_request::TxRequestDetailsType {
+                request_index: Some(index),
+                tx_hash,
                 ..Default::default()
-            },
-        )
+            }),
+            ..Default::default()
+        })
     }
 
-    fn tx_ack(interp: &mut Interp, request: Vec<u8>) -> btc::tx_ack::TransactionType {
+    fn tx_ack(interp: &mut Interp, request: Vec<u8>) -> pb::tx_ack::TransactionType {
         let transmit = interp.exchange(request).unwrap().expect("transaction ack");
         let (kind, payload) = device_frame(transmit);
         assert_eq!(kind, api::MessageType::TxAck as u16);
-        btc::TxAck::decode(payload.as_slice()).unwrap().tx.unwrap()
+        pb::TxAck::parse_from_bytes(&payload).unwrap().tx.unwrap()
     }
 
     #[test]
@@ -1282,60 +1274,33 @@ mod tests {
             api::MessageType::GetPublicKey as u16
         );
         let sign = interp
-            .exchange(framed(
-                api::MessageType::PublicKey,
-                &btc::PublicKey {
-                    node: pb::HdNodeType {
-                        depth: 0,
-                        fingerprint: 0,
-                        child_num: 0,
-                        chain_code: vec![0; 32],
-                        private_key: None,
-                        public_key: vec![0; 33],
-                    },
-                    xpub: String::new(),
-                    root_fingerprint: Some(0x0102_0304),
-                    descriptor: None,
-                },
-            ))
+            .exchange(master_public_key(0x0102_0304))
             .unwrap()
             .unwrap();
         assert_eq!(device_frame(sign).0, api::MessageType::SignTx as u16);
 
-        let meta = tx_ack(
-            &mut interp,
-            request(btc::tx_request::RequestType::Txmeta, 0, None),
-        );
+        let meta = tx_ack(&mut interp, request(RequestType::TXMETA, 0, None));
         assert_eq!(meta.inputs_cnt, Some(2));
         assert_eq!(meta.outputs_cnt, Some(1));
 
-        let own = tx_ack(
-            &mut interp,
-            request(btc::tx_request::RequestType::Txinput, 0, None),
-        );
+        let own = tx_ack(&mut interp, request(RequestType::TXINPUT, 0, None));
         assert_eq!(
             own.inputs[0].script_type,
-            Some(btc::InputScriptType::Spendaddress as i32)
+            Some(pb::InputScriptType::SPENDADDRESS.into())
         );
-        let foreign = tx_ack(
-            &mut interp,
-            request(btc::tx_request::RequestType::Txinput, 1, None),
-        );
+        let foreign = tx_ack(&mut interp, request(RequestType::TXINPUT, 1, None));
         assert_eq!(
             foreign.inputs[0].script_type,
-            Some(btc::InputScriptType::Spendwitness as i32)
+            Some(pb::InputScriptType::SPENDWITNESS.into())
         );
         assert_eq!(
             foreign.inputs[0].address_n,
             [0x8000_0054, 0x8000_0000, 0x8000_0000, 0, 0]
         );
         assert_eq!(
-            tx_ack(
-                &mut interp,
-                request(btc::tx_request::RequestType::Txoutput, 0, None),
-            )
-            .outputs
-            .len(),
+            tx_ack(&mut interp, request(RequestType::TXOUTPUT, 0, None))
+                .outputs
+                .len(),
             1
         );
 
@@ -1345,11 +1310,7 @@ mod tests {
         assert_eq!(
             tx_ack(
                 &mut interp,
-                request(
-                    btc::tx_request::RequestType::Txmeta,
-                    0,
-                    Some(previous_hash.clone()),
-                ),
+                request(RequestType::TXMETA, 0, Some(previous_hash.clone())),
             )
             .outputs_cnt,
             Some(1)
@@ -1357,11 +1318,7 @@ mod tests {
         assert_eq!(
             tx_ack(
                 &mut interp,
-                request(
-                    btc::tx_request::RequestType::Txinput,
-                    0,
-                    Some(previous_hash.clone()),
-                ),
+                request(RequestType::TXINPUT, 0, Some(previous_hash.clone())),
             )
             .inputs
             .len(),
@@ -1370,11 +1327,7 @@ mod tests {
         assert_eq!(
             tx_ack(
                 &mut interp,
-                request(
-                    btc::tx_request::RequestType::Txoutput,
-                    0,
-                    Some(previous_hash),
-                ),
+                request(RequestType::TXOUTPUT, 0, Some(previous_hash)),
             )
             .bin_outputs
             .len(),
@@ -1385,37 +1338,30 @@ mod tests {
             .unwrap()
             .serialize_der()
             .to_vec();
-        let foreign_signature = btc::TxRequest {
-            request_type: Some(btc::tx_request::RequestType::Txmeta as i32),
-            details: Some(btc::tx_request::TxRequestDetailsType {
+        let foreign_signature = pb::TxRequest {
+            request_type: Some(RequestType::TXMETA.into()),
+            details: MessageField::some(pb::tx_request::TxRequestDetailsType {
                 request_index: Some(0),
                 ..Default::default()
             }),
-            serialized: Some(btc::tx_request::TxRequestSerializedType {
+            serialized: MessageField::some(pb::tx_request::TxRequestSerializedType {
                 signature_index: Some(1),
                 signature: Some(signature.clone()),
-                serialized_tx: None,
-            }),
-        };
-        let _ = tx_ack(
-            &mut interp,
-            framed(api::MessageType::TxRequest, &foreign_signature),
-        );
-        let finished = btc::TxRequest {
-            request_type: Some(btc::tx_request::RequestType::Txfinished as i32),
-            serialized: Some(btc::tx_request::TxRequestSerializedType {
-                signature_index: Some(0),
-                signature: Some(signature),
-                serialized_tx: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
-        assert!(
-            interp
-                .exchange(framed(api::MessageType::TxRequest, &finished))
-                .unwrap()
-                .is_none()
-        );
+        let _ = tx_ack(&mut interp, framed(&foreign_signature));
+        let finished = pb::TxRequest {
+            request_type: Some(RequestType::TXFINISHED.into()),
+            serialized: MessageField::some(pb::tx_request::TxRequestSerializedType {
+                signature_index: Some(0),
+                signature: Some(signature),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(interp.exchange(framed(&finished)).unwrap().is_none());
         let Response::SignedPsbt(psbt) = interp.end().unwrap() else {
             panic!("expected signed PSBT")
         };

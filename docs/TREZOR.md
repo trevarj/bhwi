@@ -27,6 +27,18 @@ by default). Protocol-v1 framing is identical over HID, WebUSB and
 the UDP emulator, so one `TrezorTransport` serves all three and the emulator
 differs only in the underlying byte channel.
 
+The Trezor and KeepKey interpreters share transport-free protobuf messages,
+builders, framing and transaction acknowledgments from `trezor-client`.
+BHWI still owns the interpreter, signing policy and device I/O. The
+[reviewed Git pin](https://github.com/trevarj/trezor-firmware/commit/323591cca02c054f884e55937e4da9fc6d44bc8d)
+is for cutover validation, not a crates.io release; upstream feedback is
+tracked in [trezor-firmware #8472](https://github.com/trezor/trezor-firmware/issues/8472).
+
+Device-specific callers use `bhwi::trezor::TrezorInputScriptType` for address
+requests. For direct protobuf or wire access, use `trezor-client` with its
+default features disabled instead of the former `bhwi::trezor::api` and
+`bhwi::trezor::proto` modules.
+
 Unlike the BitBox02 simulator, the Trezor emulator does **not** auto-confirm.
 Any command that shows a prompt needs a debuglink button press. `e2e/trezor`
 drives this through `debuglink::DebugLink`; the same encoders are reused by the
@@ -151,10 +163,8 @@ gate starts the prepared emulator for its own model.
 
 ## Upstream references
 
-- [trezor-firmware](https://github.com/trezor/trezor-firmware) — both the legacy
-  (Model One) and core (Model T) emulators, and the protobuf definitions the
-  vendored bindings in [`bhwi/src/trezor/proto.rs`](../bhwi/src/trezor/proto.rs)
-  are generated from.
+- [trezor-firmware](https://github.com/trezor/trezor-firmware) provides both
+  emulators and the upstream `trezor-client` crate.
 - `hwilib/devices/trezorlib` in Bitcoin Core HWI — the reference client the BHWI
   protocol code is checked against.
 

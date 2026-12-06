@@ -3,11 +3,12 @@ use std::{future::Future, io, time::Duration};
 use async_trait::async_trait;
 use bhwi::{
     common::{self, HostRequest, HostResponse},
-    keepkey::{api, proto::DebugLinkState},
+    keepkey::proto::DebugLinkState,
 };
 use bhwi_async::{HWIDeviceError, HostInteraction};
 use prost::Message;
 use tokio::net::UdpSocket;
+use trezor_client::protocol::{CodecError, V1Decoder, encode_v1};
 
 pub const DEFAULT_MAIN_ADDR: &str = bhwi::keepkey::DEFAULT_KEEPKEY_EMULATOR;
 pub const DEFAULT_DEBUGLINK_ADDR: &str = "127.0.0.1:11045";
@@ -20,9 +21,6 @@ const DEBUGLINK_STATE: u16 = 102;
 const LOCK_DEVICE: u16 = 24;
 const SUCCESS: u16 = 2;
 const REPORT_SIZE: usize = 64;
-const CHUNK_SIZE: usize = REPORT_SIZE - 1;
-const REPORT_PREFIX: u8 = 0x3f;
-const HEADER_SIZE: usize = 8;
 const MAX_PAYLOAD_SIZE: usize = 64 * 1024;
 const DECISION_INTERVAL: Duration = Duration::from_millis(200);
 const DEBUGLINK_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,11 +60,8 @@ impl DebugLink {
         Self::connect(DEFAULT_DEBUGLINK_ADDR).await
     }
 
-    async fn send_frame(&self, frame: &[u8]) -> io::Result<()> {
-        for chunk in frame.chunks(CHUNK_SIZE) {
-            let mut report = [0u8; REPORT_SIZE];
-            report[0] = REPORT_PREFIX;
-            report[1..1 + chunk.len()].copy_from_slice(chunk);
+    async fn send_frame(&self, message_type: u16, payload: &[u8]) -> io::Result<()> {
+        for report in encode_v1(message_type, payload).map_err(codec_error)? {
             if self.socket.send(&report).await? != report.len() {
                 return Err(invalid_data("could not send a complete KeepKey report"));
             }
@@ -76,33 +71,15 @@ impl DebugLink {
 
     async fn receive_frame(&self) -> io::Result<(u16, Vec<u8>)> {
         let mut report = [0u8; REPORT_SIZE];
-        let mut frame = Vec::new();
-        let mut total = None;
+        let mut payload = Vec::new();
+        let mut decoder = V1Decoder::new(MAX_PAYLOAD_SIZE);
         loop {
-            if self.socket.recv(&mut report).await? != REPORT_SIZE {
-                return Err(invalid_data("could not read a complete KeepKey report"));
-            }
-            if report[0] != REPORT_PREFIX {
-                return Err(invalid_data("unexpected KeepKey report prefix"));
-            }
-            frame.extend_from_slice(&report[1..]);
-            if total.is_none() && frame.len() >= HEADER_SIZE {
-                if frame[..2] != *b"##" {
-                    return Err(invalid_data("missing KeepKey frame magic"));
-                }
-                let payload_len =
-                    u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-                if payload_len > MAX_PAYLOAD_SIZE {
-                    return Err(invalid_data("KeepKey frame is too large"));
-                }
-                total = Some(HEADER_SIZE + payload_len);
-            }
-            if let Some(total) = total
-                && frame.len() >= total
+            let read = self.socket.recv(&mut report).await?;
+            if let Some((message_type, _)) = decoder
+                .push_report(&report[..read], &mut payload)
+                .map_err(codec_error)?
             {
-                frame.truncate(total);
-                let message_type = u16::from_be_bytes([frame[2], frame[3]]);
-                return Ok((message_type, frame.split_off(HEADER_SIZE)));
+                return Ok((message_type, payload));
             }
         }
     }
@@ -114,7 +91,7 @@ impl DebugLink {
         timeout: Duration,
     ) -> io::Result<(u16, Vec<u8>)> {
         tokio::time::timeout(timeout, async {
-            self.send_frame(&api::frame(message_type, payload)).await?;
+            self.send_frame(message_type, payload).await?;
             self.receive_frame().await
         })
         .await
@@ -133,7 +110,7 @@ impl DebugLink {
 
     pub async fn decide(&self, button: DebugButton) -> io::Result<()> {
         // DebugLinkDecision.yes_no is protobuf field 1 (varint).
-        self.send_frame(&api::frame(DEBUGLINK_DECISION, &[0x08, button as u8]))
+        self.send_frame(DEBUGLINK_DECISION, &[0x08, button as u8])
             .await
     }
 
@@ -398,6 +375,18 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn codec_error(error: CodecError) -> io::Error {
+    match error {
+        CodecError::UnexpectedReportSize { .. } => {
+            invalid_data("could not read a complete KeepKey report")
+        }
+        CodecError::InvalidReportPrefix { .. } => invalid_data("unexpected KeepKey report prefix"),
+        CodecError::InvalidFrameMagic => invalid_data("missing KeepKey frame magic"),
+        CodecError::PayloadTooLarge { .. } => invalid_data("KeepKey frame is too large"),
+        other => io::Error::new(io::ErrorKind::InvalidData, other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +415,40 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "timed out waiting for KeepKey debuglink response"
+        );
+    }
+
+    #[tokio::test]
+    async fn debug_state_decodes_across_reports() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let link = DebugLink::connect(&peer.local_addr().unwrap().to_string())
+            .await
+            .unwrap();
+        let responder = tokio::spawn(async move {
+            let mut query = [0; REPORT_SIZE];
+            let (read, client) = peer.recv_from(&mut query).await.unwrap();
+            assert_eq!(read, REPORT_SIZE);
+            assert_eq!(&query[..9], b"\x3f##\x00\x65\x00\x00\x00\x00");
+
+            let payload = DebugLinkState {
+                layout: Some(vec![0xab; 60]),
+                matrix: Some("923456781".into()),
+                recovery_auto_completed_word: Some("alcohol".into()),
+                ..DebugLinkState::default()
+            }
+            .encode_to_vec();
+            for report in encode_v1(102, &payload).unwrap() {
+                peer.send_to(&report, client).await.unwrap();
+            }
+        });
+
+        let state = link.state().await.unwrap();
+        responder.await.unwrap();
+        assert_eq!(state.matrix.as_deref(), Some("923456781"));
+        assert_eq!(state.recovery_cipher, None);
+        assert_eq!(
+            state.recovery_auto_completed_word.as_deref(),
+            Some("alcohol")
         );
     }
 

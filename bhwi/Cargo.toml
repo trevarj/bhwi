@@ -13,7 +13,7 @@ description = "Sans-IO Bitcoin hardware wallet interpreters and their common com
 default = ["bitbox", "coldcard", "jade", "keepkey", "ledger", "specter", "trezor"]
 coldcard = ["dep:aes", "dep:ctr", "dep:k256"]
 jade = ["dep:hex", "serde", "serde_bytes", "serde_cbor"]
-keepkey = ["trezor"]
+keepkey = ["trezor", "dep:prost"]
 ledger = []
 specter = []
 bitbox = [
@@ -29,7 +29,8 @@ bitbox = [
     "dep:zeroize_derive",
 ]
 trezor = [
-    "dep:prost",
+    "dep:protobuf",
+    "dep:trezor-client",
     "dep:unicode-normalization",
     "dep:zeroize_derive",
 ]
@@ -39,10 +40,12 @@ base64ct = { workspace = true, features = ["alloc"] }
 bitcoin.workspace = true
 log.workspace = true # TODO: remove me
 miniscript.workspace = true
+protobuf = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json.workspace = true
 serde_cbor = { workspace = true, optional = true }
 thiserror.workspace = true
+trezor-client = { workspace = true, features = ["bitcoin"], optional = true }
 
 serde_bytes = { version = "0.11.14", optional = true }
 

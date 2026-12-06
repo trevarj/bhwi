@@ -3,19 +3,17 @@ use crate::{
     transport::{Channel, io_error_kind},
 };
 use async_trait::async_trait;
+use trezor_client::protocol::{CodecError, V1Decoder, encode_v1, frame_header, parse_frame};
 
 const REPORT_SIZE: usize = 64;
-const CHUNK_SIZE: usize = 63;
-const REPORT_PREFIX: u8 = 0x3f;
 const HEADER_LEN: usize = 8;
-const MAGIC: [u8; 2] = *b"##";
 // Well above any device-to-host V1 message; a Trezor One has 192 KB of SRAM in total.
 const MAX_PAYLOAD_LEN: usize = 64 * 1024;
 
 /// A Trezor-compatible report-framing or channel failure.
 #[derive(Debug, thiserror::Error)]
 pub enum TrezorTransportError {
-    /// A short report, invalid header, or oversized declared frame.
+    /// Invalid framing or an incomplete report transfer.
     #[error("communication error: {0}")]
     Comm(
         /// The framing failure description.
@@ -33,9 +31,12 @@ pub enum TrezorTransportError {
 
 /// Trezor and KeepKey version-1 frames over 64-byte reports.
 ///
-/// Splits already-encoded frames into 63-byte chunks. Responses retain the
-/// message header, omit report padding, and reject declared payloads above
-/// 64 KiB. Channel implementations supply timeouts; this adapter adds none.
+/// Sends logical frames as V1 reports. Responses retain the message header,
+/// omit report padding, and reject declared payloads above 64 KiB. Channel
+/// implementations supply timeouts; this adapter adds none.
+///
+/// Requests must contain a complete logical frame; bytes after its declared
+/// payload are ignored.
 pub struct TrezorTransport<C> {
     channel: C,
 }
@@ -47,53 +48,53 @@ impl<C> TrezorTransport<C> {
     }
 }
 
+fn framing_error(error: CodecError) -> TrezorTransportError {
+    let reason = match error {
+        CodecError::IncompleteFrame => "incomplete trezor frame",
+        CodecError::InvalidFrameMagic => "missing trezor frame magic",
+        CodecError::UnexpectedReportSize { .. } => "could not read whole report",
+        CodecError::InvalidReportPrefix { .. } => "unexpected report prefix",
+        CodecError::PayloadTooLarge { .. } => "declared frame length too large",
+        CodecError::LengthOverflow => "trezor frame length overflow",
+        CodecError::AllocationFailed(_) => "could not allocate trezor frame buffer",
+    };
+    TrezorTransportError::Comm(reason)
+}
+
 #[async_trait(?Send)]
 impl<C: Channel> Transport for TrezorTransport<C> {
     type Error = TrezorTransportError;
 
     async fn exchange(&mut self, request: &[u8], _encrypted: bool) -> Result<Vec<u8>, Self::Error> {
-        let mut report = [0u8; REPORT_SIZE];
-        for chunk in request.chunks(CHUNK_SIZE) {
-            report.fill(0);
-            report[0] = REPORT_PREFIX;
-            report[1..1 + chunk.len()].copy_from_slice(chunk);
+        let (message_type, payload) = parse_frame(request).map_err(framing_error)?;
+        for report in encode_v1(message_type, payload).map_err(framing_error)? {
             let size = self.channel.send(&report).await?;
             if size < report.len() {
                 return Err(TrezorTransportError::Comm("could not send whole report"));
             }
         }
 
-        let mut data: Vec<u8> = Vec::new();
-        let mut total: Option<usize> = None;
+        let mut frame = Vec::new();
+        frame
+            .try_reserve(HEADER_LEN)
+            .map_err(|error| framing_error(CodecError::AllocationFailed(error)))?;
+        frame.resize(HEADER_LEN, 0);
+        let mut decoder = V1Decoder::new(MAX_PAYLOAD_LEN);
+        let mut report = [0; REPORT_SIZE];
         loop {
             let read = self.channel.receive(&mut report).await?;
-            if read != REPORT_SIZE {
-                return Err(TrezorTransportError::Comm("could not read whole report"));
-            }
-            if report[0] != REPORT_PREFIX {
-                return Err(TrezorTransportError::Comm("unexpected report prefix"));
-            }
-            data.extend_from_slice(&report[1..REPORT_SIZE]);
-            if total.is_none() && data.len() >= HEADER_LEN {
-                if data[0..2] != MAGIC {
-                    return Err(TrezorTransportError::Comm("missing trezor frame magic"));
-                }
-                let len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
-                if len > MAX_PAYLOAD_LEN {
-                    return Err(TrezorTransportError::Comm(
-                        "declared frame length too large",
-                    ));
-                }
-                total = Some(HEADER_LEN + len);
-            }
-            if let Some(total) = total
-                && data.len() >= total
+            let report = report
+                .get(..read)
+                .ok_or_else(|| framing_error(CodecError::UnexpectedReportSize { actual: read }))?;
+            if let Some((message_type, payload_len)) = decoder
+                .push_report(report, &mut frame)
+                .map_err(framing_error)?
             {
-                data.truncate(total);
-                break;
+                let header = frame_header(message_type, payload_len).map_err(framing_error)?;
+                frame[..HEADER_LEN].copy_from_slice(&header);
+                return Ok(frame);
             }
         }
-        Ok(data)
     }
 
     fn error_kind(&self, error: &Self::Error) -> ErrorKind {
@@ -107,35 +108,13 @@ impl<C: Channel> Transport for TrezorTransport<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::Channel;
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
+    use futures::executor::block_on;
+    use std::{cell::RefCell, collections::VecDeque, io};
 
-    struct MockChannel {
-        sent: RefCell<Vec<Vec<u8>>>,
-        to_receive: RefCell<VecDeque<[u8; REPORT_SIZE]>>,
-    }
-
-    #[async_trait(?Send)]
-    impl Channel for MockChannel {
-        async fn send(&self, data: &[u8]) -> Result<usize, std::io::Error> {
-            self.sent.borrow_mut().push(data.to_vec());
-            Ok(data.len())
-        }
-        async fn receive(&mut self, data: &mut [u8]) -> Result<usize, std::io::Error> {
-            let report = self
-                .to_receive
-                .borrow_mut()
-                .pop_front()
-                .expect("no report queued");
-            data[..REPORT_SIZE].copy_from_slice(&report);
-            Ok(REPORT_SIZE)
-        }
-    }
-
-    fn v1_frame(msg_type: u16, payload: &[u8]) -> Vec<u8> {
-        let mut frame = MAGIC.to_vec();
-        frame.extend_from_slice(&msg_type.to_be_bytes());
+    // Independent wire fixtures keep this test meaningful if the vendor's framing changes.
+    fn v1_frame(message_type: u16, payload: &[u8]) -> Vec<u8> {
+        let mut frame = b"##".to_vec();
+        frame.extend_from_slice(&message_type.to_be_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
         frame
@@ -143,91 +122,178 @@ mod tests {
 
     fn reports_of(frame: &[u8]) -> VecDeque<[u8; REPORT_SIZE]> {
         frame
-            .chunks(CHUNK_SIZE)
+            .chunks(REPORT_SIZE - 1)
             .map(|chunk| {
-                let mut report = [0u8; REPORT_SIZE];
-                report[0] = REPORT_PREFIX;
+                let mut report = [0; REPORT_SIZE];
+                report[0] = 0x3f;
                 report[1..1 + chunk.len()].copy_from_slice(chunk);
                 report
             })
             .collect()
     }
 
-    fn run(request: &[u8], reply: &[u8]) -> (Vec<Vec<u8>>, Result<Vec<u8>, TrezorTransportError>) {
-        let mut transport = TrezorTransport::new(MockChannel {
-            sent: RefCell::new(Vec::new()),
-            to_receive: RefCell::new(reports_of(reply)),
-        });
-        let out = futures::executor::block_on(transport.exchange(request, false));
-        (transport.channel.sent.into_inner(), out)
+    #[derive(Default)]
+    struct MockChannel {
+        sent: RefCell<VecDeque<[u8; REPORT_SIZE]>>,
+        send_result: RefCell<Option<io::Result<usize>>>,
+        to_receive: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl MockChannel {
+        fn new(reports: VecDeque<[u8; REPORT_SIZE]>) -> Self {
+            Self {
+                to_receive: reports
+                    .into_iter()
+                    .map(|report| Ok(report.to_vec()))
+                    .collect(),
+                ..Self::default()
+            }
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl Channel for MockChannel {
+        async fn send(&self, data: &[u8]) -> io::Result<usize> {
+            self.sent.borrow_mut().push_back(data.try_into().unwrap());
+            self.send_result
+                .borrow_mut()
+                .take()
+                .unwrap_or(Ok(data.len()))
+        }
+
+        async fn receive(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            let report = self.to_receive.pop_front().expect("no report queued")?;
+            data[..report.len()].copy_from_slice(&report);
+            Ok(report.len())
+        }
     }
 
     #[test]
-    fn single_report_frame_round_trips() {
-        let reply = v1_frame(30, b"tb1p");
-        let (sent, out) = run(&v1_frame(29, b"req"), &reply);
-        assert_eq!(out.unwrap(), reply);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].len(), REPORT_SIZE);
-        assert_eq!(sent[0][0], REPORT_PREFIX);
+    fn report_boundaries_and_raw_ids_round_trip() {
+        for len in [0, 55, 56, 63, 64, 200, MAX_PAYLOAD_LEN] {
+            let reply = v1_frame(80, &vec![0xab; len]);
+            let request = v1_frame(81, &vec![0xcd; len]);
+            let mut transport = TrezorTransport::new(MockChannel::new(reports_of(&reply)));
+            let out = block_on(transport.exchange(&request, false)).unwrap();
+            assert_eq!(out, reply, "payload length {len}");
+            assert_eq!(
+                transport.channel.sent.into_inner(),
+                reports_of(&request),
+                "payload length {len}",
+            );
+        }
     }
 
     #[test]
-    fn multi_report_frame_round_trips() {
-        let payload = vec![0xabu8; 200];
-        let reply = v1_frame(12, &payload);
-        let request = v1_frame(11, &[0xcd; 130]);
-        let (sent, out) = run(&request, &reply);
-        assert_eq!(out.unwrap(), reply);
-        assert_eq!(sent.len(), request.len().div_ceil(CHUNK_SIZE));
-        assert!(
-            sent.iter()
-                .all(|r| r.len() == REPORT_SIZE && r[0] == REPORT_PREFIX)
+    fn only_the_declared_payload_is_transferred() {
+        let request = v1_frame(29, b"");
+        let mut padded_request = request.clone();
+        padded_request.extend_from_slice(&[0xfe; REPORT_SIZE]);
+        let reply = v1_frame(30, b"abc");
+        let mut reports = reports_of(&reply);
+        reports[0][1 + reply.len()..].fill(0xff);
+        let mut transport = TrezorTransport::new(MockChannel::new(reports));
+        let out = block_on(transport.exchange(&padded_request, false)).unwrap();
+        assert_eq!(out, reply);
+        assert_eq!(transport.channel.sent.into_inner(), reports_of(&request));
+    }
+
+    #[test]
+    fn malformed_request_is_not_sent() {
+        let mut transport = TrezorTransport::new(MockChannel::default());
+        let request = v1_frame(29, b"x");
+        let out = block_on(transport.exchange(&request[..HEADER_LEN], false));
+        assert!(matches!(
+            out,
+            Err(TrezorTransportError::Comm("incomplete trezor frame"))
+        ));
+        assert!(transport.channel.sent.borrow().is_empty());
+    }
+
+    fn assert_comm_error(channel: MockChannel, reason: &'static str) {
+        let mut transport = TrezorTransport::new(channel);
+        let error = block_on(transport.exchange(&v1_frame(29, b""), false)).unwrap_err();
+        assert!(matches!(&error, TrezorTransportError::Comm(actual) if *actual == reason));
+        assert_eq!(transport.error_kind(&error), ErrorKind::Transport);
+    }
+
+    #[test]
+    fn malformed_reports_are_communication_errors() {
+        let reply = v1_frame(30, b"x");
+        for (index, reason) in [
+            (0, "unexpected report prefix"),
+            (1, "missing trezor frame magic"),
+        ] {
+            let mut reports = reports_of(&reply);
+            reports[0][index] = 0;
+            assert_comm_error(MockChannel::new(reports), reason);
+        }
+
+        let mut oversized = v1_frame(30, b"");
+        oversized[4..8].copy_from_slice(&((MAX_PAYLOAD_LEN + 1) as u32).to_be_bytes());
+        assert_comm_error(
+            MockChannel::new(reports_of(&oversized)),
+            "declared frame length too large",
         );
     }
 
     #[test]
-    fn reassembly_stops_at_declared_length() {
-        let reply = v1_frame(30, b"abc");
-        let mut reports = reports_of(&reply);
-        for byte in reports[0].iter_mut().skip(1 + reply.len()) {
-            *byte = 0xff;
+    fn short_transfers_are_communication_errors() {
+        let short_send = MockChannel {
+            send_result: RefCell::new(Some(Ok(REPORT_SIZE - 1))),
+            ..MockChannel::default()
+        };
+        assert_comm_error(short_send, "could not send whole report");
+
+        for len in [0, 56] {
+            let mut channel = MockChannel::new(reports_of(&v1_frame(30, &vec![0xab; len])));
+            channel
+                .to_receive
+                .back_mut()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .pop();
+            assert_comm_error(channel, "could not read whole report");
         }
-        let mut transport = TrezorTransport::new(MockChannel {
-            sent: RefCell::new(Vec::new()),
-            to_receive: RefCell::new(reports),
-        });
-        let out = futures::executor::block_on(transport.exchange(&v1_frame(29, b""), false));
-        assert_eq!(out.unwrap(), reply);
     }
 
     #[test]
-    fn bad_report_prefix_errors() {
-        let mut bad = reports_of(&v1_frame(30, b"x"));
-        bad[0][0] = 0x00;
-        let mut transport = TrezorTransport::new(MockChannel {
-            sent: RefCell::new(Vec::new()),
-            to_receive: RefCell::new(bad),
-        });
-        let out = futures::executor::block_on(transport.exchange(&v1_frame(29, b""), false));
-        assert!(matches!(out, Err(TrezorTransportError::Comm(_))));
-    }
-
-    #[test]
-    fn oversized_declared_length_errors() {
-        let mut header = MAGIC.to_vec();
-        header.extend_from_slice(&30u16.to_be_bytes());
-        header.extend_from_slice(&u32::MAX.to_be_bytes());
-        let mut transport = TrezorTransport::new(MockChannel {
-            sent: RefCell::new(Vec::new()),
-            to_receive: RefCell::new(reports_of(&header)),
-        });
-        let out = futures::executor::block_on(transport.exchange(&v1_frame(29, b""), false));
-        assert!(matches!(
-            out,
-            Err(TrezorTransportError::Comm(
-                "declared frame length too large"
-            ))
-        ));
+    fn io_failures_keep_channel_context_and_kind() {
+        let send = MockChannel {
+            send_result: RefCell::new(Some(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "device went away",
+            )))),
+            ..MockChannel::default()
+        };
+        let receive = MockChannel {
+            to_receive: VecDeque::from([Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "channel deadline expired",
+            ))]),
+            ..MockChannel::default()
+        };
+        for (channel, kind, message, classified) in [
+            (
+                send,
+                io::ErrorKind::BrokenPipe,
+                "device went away",
+                ErrorKind::Disconnected,
+            ),
+            (
+                receive,
+                io::ErrorKind::TimedOut,
+                "channel deadline expired",
+                ErrorKind::Transport,
+            ),
+        ] {
+            let mut transport = TrezorTransport::new(channel);
+            let error = block_on(transport.exchange(&v1_frame(29, b""), false)).unwrap_err();
+            assert!(
+                matches!(&error, TrezorTransportError::Io(source) if source.kind() == kind && source.to_string() == message)
+            );
+            assert_eq!(transport.error_kind(&error), classified);
+        }
     }
 }
