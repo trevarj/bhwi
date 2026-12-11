@@ -3,12 +3,9 @@ use crate::{
     transport::{Channel, io_error_kind},
 };
 use async_trait::async_trait;
-use trezor_client::protocol::{CodecError, V1Decoder, encode_v1, frame_header, parse_frame};
-
-const REPORT_SIZE: usize = 64;
-const HEADER_LEN: usize = 8;
-// Well above any device-to-host V1 message; a Trezor One has 192 KB of SRAM in total.
-const MAX_PAYLOAD_LEN: usize = 64 * 1024;
+use trezor_client::protocol::v1::{
+    CodecError, FRAME_HEADER_LEN, REPORT_LEN as REPORT_SIZE, decode_into, encode_frame,
+};
 
 /// A Trezor-compatible report-framing or channel failure.
 #[derive(Debug, thiserror::Error)]
@@ -50,13 +47,11 @@ impl<C> TrezorTransport<C> {
 
 fn framing_error(error: CodecError) -> TrezorTransportError {
     let reason = match error {
-        CodecError::IncompleteFrame => "incomplete trezor frame",
-        CodecError::InvalidFrameMagic => "missing trezor frame magic",
-        CodecError::UnexpectedReportSize { .. } => "could not read whole report",
-        CodecError::InvalidReportPrefix { .. } => "unexpected report prefix",
+        CodecError::InvalidFrameLength { .. } => "incomplete trezor frame",
+        CodecError::InvalidHeader => "missing trezor frame magic",
+        CodecError::ShortReport(_) => "could not read whole report",
         CodecError::PayloadTooLarge { .. } => "declared frame length too large",
-        CodecError::LengthOverflow => "trezor frame length overflow",
-        CodecError::AllocationFailed(_) => "could not allocate trezor frame buffer",
+        CodecError::OutOfMemory { .. } => "could not allocate trezor frame buffer",
     };
     TrezorTransportError::Comm(reason)
 }
@@ -66,8 +61,16 @@ impl<C: Channel> Transport for TrezorTransport<C> {
     type Error = TrezorTransportError;
 
     async fn exchange(&mut self, request: &[u8], _encrypted: bool) -> Result<Vec<u8>, Self::Error> {
-        let (message_type, payload) = parse_frame(request).map_err(framing_error)?;
-        for report in encode_v1(message_type, payload).map_err(framing_error)? {
+        if request.len() < FRAME_HEADER_LEN {
+            return Err(TrezorTransportError::Comm("incomplete trezor frame"));
+        }
+        let reports = match encode_frame(request) {
+            Err(CodecError::InvalidFrameLength { len, expected }) if expected < len => {
+                encode_frame(&request[..expected])
+            }
+            result => result,
+        };
+        for report in reports.map_err(framing_error)? {
             let size = self.channel.send(&report).await?;
             if size < report.len() {
                 return Err(TrezorTransportError::Comm("could not send whole report"));
@@ -75,23 +78,19 @@ impl<C: Channel> Transport for TrezorTransport<C> {
         }
 
         let mut frame = Vec::new();
-        frame
-            .try_reserve(HEADER_LEN)
-            .map_err(|error| framing_error(CodecError::AllocationFailed(error)))?;
-        frame.resize(HEADER_LEN, 0);
-        let mut decoder = V1Decoder::new(MAX_PAYLOAD_LEN);
         let mut report = [0; REPORT_SIZE];
         loop {
             let read = self.channel.receive(&mut report).await?;
-            let report = report
-                .get(..read)
-                .ok_or_else(|| framing_error(CodecError::UnexpectedReportSize { actual: read }))?;
-            if let Some((message_type, payload_len)) = decoder
-                .push_report(report, &mut frame)
-                .map_err(framing_error)?
-            {
-                let header = frame_header(message_type, payload_len).map_err(framing_error)?;
-                frame[..HEADER_LEN].copy_from_slice(&header);
+            if read != REPORT_SIZE {
+                return Err(TrezorTransportError::Comm("could not read whole report"));
+            }
+            let complete = decode_into(&report, &mut frame).map_err(|error| match error {
+                CodecError::InvalidHeader if report[0] != b'?' => {
+                    TrezorTransportError::Comm("unexpected report prefix")
+                }
+                other => framing_error(other),
+            })?;
+            if complete {
                 return Ok(frame);
             }
         }
@@ -110,6 +109,7 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
     use std::{cell::RefCell, collections::VecDeque, io};
+    use trezor_client::protocol::v1::MAX_PAYLOAD_LEN;
 
     // Independent wire fixtures keep this test meaningful if the vendor's framing changes.
     fn v1_frame(message_type: u16, payload: &[u8]) -> Vec<u8> {
@@ -202,7 +202,7 @@ mod tests {
     fn malformed_request_is_not_sent() {
         let mut transport = TrezorTransport::new(MockChannel::default());
         let request = v1_frame(29, b"x");
-        let out = block_on(transport.exchange(&request[..HEADER_LEN], false));
+        let out = block_on(transport.exchange(&request[..FRAME_HEADER_LEN], false));
         assert!(matches!(
             out,
             Err(TrezorTransportError::Comm("incomplete trezor frame"))
@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn short_transfers_are_communication_errors() {
+    fn invalid_transfer_sizes_are_communication_errors() {
         let short_send = MockChannel {
             send_result: RefCell::new(Some(Ok(REPORT_SIZE - 1))),
             ..MockChannel::default()
@@ -253,7 +253,7 @@ mod tests {
                 .unwrap()
                 .as_mut()
                 .unwrap()
-                .pop();
+                .truncate(REPORT_SIZE - 1);
             assert_comm_error(channel, "could not read whole report");
         }
     }

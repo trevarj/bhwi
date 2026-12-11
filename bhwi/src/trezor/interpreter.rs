@@ -13,12 +13,9 @@ use crate::common::{HostRequest, PinMatrixRequestKind};
 use crate::miniscript::descriptor::{DescriptorPublicKey, SinglePubKey, Wildcard};
 use crate::passphrase::HostPassphrase;
 use crate::trezor::{TrezorError, TrezorInputScriptType};
-use protobuf::{CodedInputStream, Message, MessageField};
-use trezor_client::flows::sign_tx::{
-    ack_transaction_input, ack_transaction_meta, ack_transaction_output,
-};
+use protobuf::{CodedInputStream, CodedOutputStream, Message, MessageField};
 use trezor_client::protos::{self, InputScriptType, MessageType, OutputScriptType};
-use trezor_client::{TrezorMessage, protocol, requests, responses};
+use trezor_client::{TrezorMessage, protocol::v1, requests, responses, utils};
 use zeroize::Zeroize;
 
 /// A Trezor command using the session's selected network.
@@ -435,13 +432,14 @@ impl Profile for TrezorProfile {
         script_type: InputScriptType,
         coin_name: String,
     ) -> Result<Vec<u8>, TrezorError> {
-        encode(&requests::get_public_key(
+        encode(&protos::GetPublicKey {
             address_n,
-            coin_name,
-            show_display,
-            Some(script_type),
-            Some(true),
-        ))
+            coin_name: Some(coin_name),
+            show_display: Some(show_display),
+            script_type: Some(script_type.into()),
+            ignore_xpub_magic: Some(true),
+            ..Default::default()
+        })
     }
 
     fn sign_message(
@@ -449,20 +447,22 @@ impl Profile for TrezorProfile {
         message: Vec<u8>,
         coin_name: String,
     ) -> Result<Vec<u8>, TrezorError> {
-        encode(&requests::sign_message(
+        encode(&protos::SignMessage {
             address_n,
-            message,
-            coin_name,
-            InputScriptType::SPENDADDRESS,
-            Some(false),
-        ))
+            message: Some(message),
+            coin_name: Some(coin_name),
+            script_type: Some(InputScriptType::SPENDADDRESS.into()),
+            no_script_type: Some(false),
+            ..Default::default()
+        })
     }
 
     fn passphrase_ack(on_device: bool, passphrase: &str) -> Result<Vec<u8>, TrezorError> {
-        encode(&requests::passphrase_ack(
-            (!on_device).then(|| passphrase.to_owned()),
-            Some(on_device),
-        ))
+        encode(&protos::PassphraseAck {
+            passphrase: (!on_device).then(|| passphrase.to_owned()),
+            on_device: Some(on_device),
+            ..Default::default()
+        })
     }
 
     fn reset_device(features: &DeviceFeatures, context: SetupCtx) -> Result<Vec<u8>, TrezorError> {
@@ -471,16 +471,18 @@ impl Profile for TrezorProfile {
                 "Trezor One setup needs host PIN entry, which is not supported in this build",
             ));
         }
-        encode(&requests::reset_device(
+        let mut request = requests::reset_device(
             128,
             context.passphrase_protection,
             true,
-            context.label,
+            String::new(),
             false,
             false,
-            Some(0),
-            Some(protos::BackupType::Bip39),
-        ))
+        );
+        request.label = context.label;
+        request.set_u2f_counter(0);
+        request.set_backup_type(protos::BackupType::Bip39);
+        encode(&request)
     }
 
     fn recovery_device(
@@ -492,16 +494,15 @@ impl Profile for TrezorProfile {
                 "Trezor One restore needs host word entry, which is not supported in this build",
             ));
         }
-        encode(&requests::recovery_device(
-            context.word_count,
-            context.passphrase_protection,
-            true,
-            context.label,
-            Some(context.u2f_counter),
-            None,
-            None,
-            None,
-        ))
+        encode(&protos::RecoveryDevice {
+            word_count: Some(context.word_count),
+            passphrase_protection: Some(context.passphrase_protection),
+            pin_protection: Some(true),
+            label: context.label,
+            enforce_wordlist: Some(true),
+            u2f_counter: Some(context.u2f_counter),
+            ..Default::default()
+        })
     }
 
     fn locked_message() -> &'static str {
@@ -563,7 +564,7 @@ impl<P: Profile> Engine<P> {
                     self.network = network;
                 }
                 self.state = State::AwaitFeatures;
-                encode(&requests::initialize(None))
+                encode(&protos::Initialize::new())
             }
             EngineCommand::GetFeatures => {
                 self.state = State::AwaitFeatures;
@@ -583,7 +584,7 @@ impl<P: Profile> Engine<P> {
                 script_type,
             } => {
                 self.state = State::AwaitAddress;
-                encode(&requests::get_address(
+                encode(&get_address(
                     address_n,
                     coin,
                     display,
@@ -594,7 +595,7 @@ impl<P: Profile> Engine<P> {
             EngineCommand::GetMultisigAddress(address) => {
                 let script_type = multisig_script_type(address.address_type);
                 let (multisig, paths) = multisig_script(&address)?;
-                let bytes = encode(&requests::get_address(
+                let bytes = encode(&get_address(
                     paths[0].clone(),
                     coin,
                     true,
@@ -623,7 +624,7 @@ impl<P: Profile> Engine<P> {
             }
             EngineCommand::PromptPin => {
                 self.state = State::AwaitPinPromptFeatures;
-                encode(&requests::initialize(None))
+                encode(&protos::Initialize::new())
             }
             EngineCommand::SendPin(pin) => {
                 self.on_device_passphrase = false;
@@ -673,8 +674,7 @@ impl<P: Profile> Engine<P> {
             return self.consume_host_response(data);
         }
 
-        let (msg_type, payload) =
-            protocol::parse_frame(&data).map_err(|_| TrezorError::MalformedFrame)?;
+        let (msg_type, payload) = parse_frame(&data).map_err(|_| TrezorError::MalformedFrame)?;
 
         if matches!(self.state, State::New | State::Finished(_)) {
             return Err(TrezorError::UnexpectedMessage(
@@ -724,7 +724,7 @@ impl<P: Profile> Engine<P> {
             if let State::AwaitMultisigAddress(ctx) = &mut self.state
                 && ctx.next < ctx.paths.len()
             {
-                let bytes = encode(&requests::get_address(
+                let bytes = encode(&get_address(
                     ctx.paths[ctx.next].clone(),
                     P::coin_name(self.network),
                     true,
@@ -954,7 +954,7 @@ impl<P: Profile> Engine<P> {
                 P::validate_psbt(&psbt, master_fp)?;
                 let tx = psbt.unsigned_tx.clone();
                 let coin = P::coin_name(self.network);
-                let bytes = encode(&requests::sign_tx(&tx, coin.clone(), Some(false)))?;
+                let bytes = encode(&sign_tx(&tx, &coin))?;
                 self.state = State::AwaitTxRequest(Box::new(SignCtx {
                     psbt,
                     tx,
@@ -1147,8 +1147,70 @@ fn check_device_pin_needed(features: &DeviceFeatures) -> Result<(), TrezorError>
     Ok(())
 }
 
-fn encode<M: TrezorMessage>(message: &M) -> Result<Vec<u8>, TrezorError> {
-    protocol::encode_message(message).map_err(|err| TrezorError::Encode(err.to_string()))
+pub(crate) fn frame_buffer(message_type: u16, payload_len: usize) -> Result<Vec<u8>, TrezorError> {
+    let length_error =
+        || TrezorError::Encode("Trezor message length does not fit the wire format".into());
+    let header = v1::frame_header(message_type, payload_len).map_err(|_| length_error())?;
+    let capacity = header
+        .len()
+        .checked_add(payload_len)
+        .filter(|&len| len <= isize::MAX as usize)
+        .ok_or_else(length_error)?;
+    let mut frame = Vec::new();
+    frame.try_reserve_exact(capacity).map_err(|err| {
+        TrezorError::Encode(format!("could not allocate Trezor frame buffer: {err}"))
+    })?;
+    frame.extend_from_slice(&header);
+    Ok(frame)
+}
+
+pub(crate) fn encode<M: TrezorMessage>(message: &M) -> Result<Vec<u8>, TrezorError> {
+    let encode_error = |err: protobuf::Error| TrezorError::Encode(err.to_string());
+    message.check_initialized().map_err(encode_error)?;
+    let payload_len = usize::try_from(message.compute_size()).map_err(|_| {
+        TrezorError::Encode("Trezor message length does not fit the wire format".into())
+    })?;
+    let mut frame = frame_buffer(M::MESSAGE_TYPE as u16, payload_len)?;
+    {
+        let mut output = CodedOutputStream::vec(&mut frame);
+        message
+            .write_to_with_cached_sizes(&mut output)
+            .and_then(|()| output.flush())
+            .map_err(encode_error)?;
+    }
+    Ok(frame)
+}
+
+fn parse_frame(frame: &[u8]) -> Result<(u16, &[u8]), v1::CodecError> {
+    match v1::parse_frame(frame) {
+        Err(v1::CodecError::InvalidFrameLength { len, expected }) if len > expected => {
+            v1::parse_frame(&frame[..expected])
+        }
+        result => result,
+    }
+}
+
+fn get_address(
+    address_n: Vec<u32>,
+    coin_name: String,
+    display: bool,
+    script_type: InputScriptType,
+    multisig: Option<protos::MultisigRedeemScriptType>,
+) -> protos::GetAddress {
+    protos::GetAddress {
+        address_n,
+        coin_name: Some(coin_name),
+        show_display: Some(display),
+        script_type: Some(script_type.into()),
+        multisig: MessageField::from_option(multisig),
+        ..Default::default()
+    }
+}
+
+fn sign_tx(tx: &Transaction, coin: &str) -> protos::SignTx {
+    let mut request = requests::sign_tx(tx, network_of(coin));
+    request.set_serialize(false);
+    request
 }
 
 fn decode<M: Message>(payload: &[u8]) -> Result<M, TrezorError> {
@@ -1952,17 +2014,19 @@ fn drive_sign(ctx: &mut SignCtx, request: protos::TxRequest) -> Result<SignStep,
                         "multisig signing did not converge".into(),
                     ));
                 }
-                return Ok(SignStep::Continue(encode(&requests::sign_tx(
-                    &ctx.tx,
-                    ctx.coin.clone(),
-                    Some(false),
-                ))?));
+                return Ok(SignStep::Continue(encode(&sign_tx(&ctx.tx, &ctx.coin))?));
             }
             return Ok(SignStep::Done(psbt));
         }
-        (RequestType::TXMETA, prev) => ack_transaction_meta(prev.unwrap_or(&ctx.tx)),
-        (RequestType::TXINPUT, Some(prev)) => ack_transaction_input(prev, index)
-            .map_err(|_| TrezorError::InvalidInput("previous input out of range".into()))?,
+        (RequestType::TXMETA, prev) => requests::tx_ack_meta(prev.unwrap_or(&ctx.tx)),
+        (RequestType::TXINPUT, Some(prev)) => {
+            let Some(input) = prev.input.get(index) else {
+                return Err(TrezorError::InvalidInput(
+                    "previous input out of range".into(),
+                ));
+            };
+            requests::tx_ack_prev_input(input)
+        }
         (RequestType::TXINPUT, None) => {
             let (acked, ignore) = our_input(ctx, index)?;
             if ignore {
@@ -1973,8 +2037,14 @@ fn drive_sign(ctx: &mut SignCtx, request: protos::TxRequest) -> Result<SignStep,
                 ..Default::default()
             }
         }
-        (RequestType::TXOUTPUT, Some(prev)) => ack_transaction_output(prev, index)
-            .map_err(|_| TrezorError::InvalidInput("previous output out of range".into()))?,
+        (RequestType::TXOUTPUT, Some(prev)) => {
+            let Some(output) = prev.output.get(index) else {
+                return Err(TrezorError::InvalidInput(
+                    "previous output out of range".into(),
+                ));
+            };
+            requests::tx_ack_prev_output(output)
+        }
         (RequestType::TXOUTPUT, None) => protos::TxAck {
             tx: MessageField::some(our_output(ctx, index)?),
             ..Default::default()
@@ -1991,7 +2061,7 @@ fn drive_sign(ctx: &mut SignCtx, request: protos::TxRequest) -> Result<SignStep,
 }
 
 pub(crate) fn address_n(path: &DerivationPath) -> Vec<u32> {
-    path.into_iter().map(|child| u32::from(*child)).collect()
+    utils::convert_path(path)
 }
 
 fn parse_xpub(response: &protos::PublicKey) -> Result<Xpub, TrezorError> {
@@ -2059,12 +2129,18 @@ mod tests {
     type Interp = TrezorInterpreter<Command, Transmit, Response, Error>;
 
     fn decode_transmit<M: Message>(transmit: Transmit) -> (u16, M) {
-        let (msg_type, payload) = protocol::parse_frame(&transmit.payload).unwrap();
+        let (msg_type, payload) = v1::parse_frame(&transmit.payload).unwrap();
         (msg_type, M::parse_from_bytes(payload).unwrap())
     }
 
     fn framed<M: TrezorMessage>(msg: &M) -> Vec<u8> {
-        protocol::encode_message(msg).unwrap()
+        encode(msg).unwrap()
+    }
+
+    fn frame(message_type: MessageType, payload: &[u8]) -> Vec<u8> {
+        let mut frame = frame_buffer(message_type as u16, payload.len()).unwrap();
+        frame.extend_from_slice(payload);
+        frame
     }
 
     fn test_features() -> protos::Features {
@@ -2355,7 +2431,7 @@ mod tests {
             else {
                 panic!("expected a transaction ACK");
             };
-            let (msg_type, payload) = protocol::parse_frame(&bytes).unwrap();
+            let (msg_type, payload) = v1::parse_frame(&bytes).unwrap();
             assert_eq!(msg_type, MessageType::MessageType_TxAck as u16);
             protos::TxAck::parse_from_bytes(payload)
                 .unwrap()
@@ -2402,7 +2478,7 @@ mod tests {
                 request_type,
                 ..Default::default()
             });
-            let (_, payload) = protocol::parse_frame(&frame).unwrap();
+            let (_, payload) = v1::parse_frame(&frame).unwrap();
             assert!(matches!(
                 drive_sign(&mut ctx, decode(payload).unwrap()),
                 Err(TrezorError::Unsupported("unknown transaction request"))
@@ -2415,7 +2491,7 @@ mod tests {
         let SignStep::Continue(bytes) = drive_sign(&mut ctx, request.clone()).unwrap() else {
             panic!("expected current transaction metadata");
         };
-        let (msg_type, payload) = protocol::parse_frame(&bytes).unwrap();
+        let (msg_type, payload) = v1::parse_frame(&bytes).unwrap();
         assert_eq!(msg_type, MessageType::MessageType_TxAck as u16);
         let meta = protos::TxAck::parse_from_bytes(payload)
             .unwrap()
@@ -2574,7 +2650,7 @@ mod tests {
                 display: false,
             })
             .unwrap();
-        let (_, payload) = protocol::parse_frame(&transmit.payload).unwrap();
+        let (_, payload) = v1::parse_frame(&transmit.payload).unwrap();
         assert!(payload.starts_with(&[
             0x08, 0xd4, 0x80, 0x80, 0x80, 0x08, // 84'
             0x08, 0x80, 0x80, 0x80, 0x80, 0x08, // 0'
@@ -3286,6 +3362,13 @@ mod tests {
             interp.exchange(vec![0, 1, 2]),
             Err(e) if e.kind() == ErrorKind::Serialization
         ));
+        let mut reply = framed(&public_key(XPUB, None));
+        assert!(matches!(
+            interp.exchange(reply[..reply.len() - 1].to_vec()),
+            Err(e) if e.kind() == ErrorKind::Serialization
+        ));
+        reply.push(0xff);
+        assert!(interp.exchange(reply).unwrap().is_none());
     }
 
     #[test]
@@ -3297,7 +3380,7 @@ mod tests {
             decode::<protos::Features>(payload),
             Err(TrezorError::Decode(message)) if !message.is_empty()
         ));
-        let frame = protocol::frame(MessageType::MessageType_Features as u16, payload).unwrap();
+        let frame = frame(MessageType::MessageType_Features, payload);
         assert!(matches!(
             interp.exchange(frame),
             Err(error) if error.kind() == ErrorKind::Serialization
@@ -3486,17 +3569,17 @@ mod tests {
             ))
             .unwrap();
         // Features.initialized=false and model=T, without the nominally required version fields.
-        let features = protocol::frame(
-            MessageType::MessageType_Features as u16,
+        let features = frame(
+            MessageType::MessageType_Features,
             &[0x60, 0x00, 0xaa, 0x01, 0x01, b'T'],
-        )
-        .unwrap();
+        );
         let transmit = interp.exchange(features).unwrap().unwrap();
         let (id, reset) = decode_transmit::<protos::ResetDevice>(transmit);
         assert_eq!(id, MessageType::MessageType_ResetDevice as u16);
         assert_eq!(reset.strength, Some(128));
         assert_eq!(reset.passphrase_protection, Some(true));
         assert_eq!(reset.pin_protection, Some(true));
+        assert_eq!(reset.label, None);
         assert_eq!(reset.u2f_counter, Some(0));
         assert_eq!(reset.skip_backup, Some(false));
         assert_eq!(reset.no_backup, Some(false));

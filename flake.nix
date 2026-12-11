@@ -188,7 +188,7 @@
         };
         cargoLock = {
           lockFile = ./Cargo.lock;
-          outputHashes."trezor-client-0.1.6" = "sha256-NkhNwPSR8nzWYrj7cN/fPXqtFV3mESaiPE1SnV7ECsA=";
+          outputHashes."trezor-client-0.1.6" = "sha256-Ukysq5CQcYNqQDNIuRXn3euAeRKknV15xQyFE+1acXU=";
         };
         bhwi-wasm-pkg = rustPlatformWasm.buildRustPackage {
           name = "bhwi-wasm-pkg";

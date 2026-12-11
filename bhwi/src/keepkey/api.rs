@@ -1,10 +1,13 @@
 //! KeepKey-specific protobuf request builders and wire message identifiers.
 
 use prost::Message;
-use trezor_client::{protocol, requests};
+use trezor_client::protos;
 
 use crate::keepkey::proto;
-use crate::trezor::{TrezorError, TrezorInputScriptType, interpreter::proto_script_type};
+use crate::trezor::{
+    TrezorError,
+    interpreter::{encode as encode_trezor, frame_buffer},
+};
 
 /// Wire identifiers used by the KeepKey protocol profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,19 +77,11 @@ pub enum MessageType {
     DebugLinkState = 102,
 }
 
-fn encode<M: Message>(message_type: MessageType, message: &M) -> Result<Vec<u8>, TrezorError> {
-    let payload_len = message.encoded_len();
-    let header = protocol::frame_header(message_type as u16, payload_len)
-        .map_err(|err| TrezorError::Encode(err.to_string()))?;
-    let len = header
-        .len()
-        .checked_add(payload_len)
-        .ok_or_else(|| TrezorError::Encode(protocol::CodecError::LengthOverflow.to_string()))?;
-    let mut frame = Vec::new();
-    frame.try_reserve_exact(len).map_err(|err| {
-        TrezorError::Encode(protocol::CodecError::AllocationFailed(err).to_string())
-    })?;
-    frame.extend_from_slice(&header);
+pub(super) fn encode<M: Message>(
+    message_type: MessageType,
+    message: &M,
+) -> Result<Vec<u8>, TrezorError> {
+    let mut frame = frame_buffer(message_type as u16, message.encoded_len())?;
     // prost's raw encoder requires enough spare capacity for the entire message.
     message.encode_raw(&mut frame);
     Ok(frame)
@@ -164,14 +159,13 @@ pub fn get_public_key(
     show_display: bool,
     coin_name: String,
 ) -> Result<Vec<u8>, TrezorError> {
-    let request = requests::get_public_key(
+    encode_trezor(&protos::GetPublicKey {
         address_n,
-        coin_name,
-        show_display,
-        Some(proto_script_type(TrezorInputScriptType::SpendAddress)),
-        None,
-    );
-    protocol::encode_message(&request).map_err(|err| TrezorError::Encode(err.to_string()))
+        coin_name: Some(coin_name),
+        show_display: Some(show_display),
+        script_type: Some(protos::InputScriptType::SPENDADDRESS.into()),
+        ..Default::default()
+    })
 }
 
 /// Encodes legacy single-key message signing with a BIP-32 path and message bytes.
@@ -198,7 +192,7 @@ pub fn sign_message(
             address_n,
             message,
             coin_name: Some(coin_name),
-            script_type: Some(proto_script_type(TrezorInputScriptType::SpendAddress) as i32),
+            script_type: Some(protos::InputScriptType::SPENDADDRESS as i32),
         },
     )
 }
@@ -233,10 +227,11 @@ pub fn debug_link_get_state() -> Result<Vec<u8>, TrezorError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trezor_client::protocol::v1;
 
     fn payload(frame: Result<Vec<u8>, TrezorError>, message_type: MessageType) -> Vec<u8> {
         let frame = frame.unwrap();
-        let (actual, payload) = protocol::parse_frame(&frame).unwrap();
+        let (actual, payload) = v1::parse_frame(&frame).unwrap();
         assert_eq!(actual, message_type as u16);
         payload.to_vec()
     }

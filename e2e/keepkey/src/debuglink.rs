@@ -8,7 +8,7 @@ use bhwi::{
 use bhwi_async::{HWIDeviceError, HostInteraction};
 use prost::Message;
 use tokio::net::UdpSocket;
-use trezor_client::protocol::{CodecError, V1Decoder, encode_v1};
+use trezor_client::protocol::v1::{CodecError, Decoder, REPORT_LEN as REPORT_SIZE, encode};
 
 pub const DEFAULT_MAIN_ADDR: &str = bhwi::keepkey::DEFAULT_KEEPKEY_EMULATOR;
 pub const DEFAULT_DEBUGLINK_ADDR: &str = "127.0.0.1:11045";
@@ -20,8 +20,6 @@ const DEBUGLINK_GET_STATE: u16 = 101;
 const DEBUGLINK_STATE: u16 = 102;
 const LOCK_DEVICE: u16 = 24;
 const SUCCESS: u16 = 2;
-const REPORT_SIZE: usize = 64;
-const MAX_PAYLOAD_SIZE: usize = 64 * 1024;
 const DECISION_INTERVAL: Duration = Duration::from_millis(200);
 const DEBUGLINK_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
@@ -61,7 +59,7 @@ impl DebugLink {
     }
 
     async fn send_frame(&self, message_type: u16, payload: &[u8]) -> io::Result<()> {
-        for report in encode_v1(message_type, payload).map_err(codec_error)? {
+        for report in encode(message_type, payload).map_err(codec_error)? {
             if self.socket.send(&report).await? != report.len() {
                 return Err(invalid_data("could not send a complete KeepKey report"));
             }
@@ -70,16 +68,23 @@ impl DebugLink {
     }
 
     async fn receive_frame(&self) -> io::Result<(u16, Vec<u8>)> {
-        let mut report = [0u8; REPORT_SIZE];
-        let mut payload = Vec::new();
-        let mut decoder = V1Decoder::new(MAX_PAYLOAD_SIZE);
+        let mut report = [0u8; REPORT_SIZE + 1];
+        let mut decoder = Decoder::new();
         loop {
             let read = self.socket.recv(&mut report).await?;
-            if let Some((message_type, _)) = decoder
-                .push_report(&report[..read], &mut payload)
-                .map_err(codec_error)?
-            {
-                return Ok((message_type, payload));
+            if read != REPORT_SIZE {
+                return Err(invalid_data("could not read a complete KeepKey report"));
+            }
+            let message = decoder
+                .decode(&report[..REPORT_SIZE])
+                .map_err(|error| match error {
+                    CodecError::InvalidHeader if report[0] != b'?' => {
+                        invalid_data("unexpected KeepKey report prefix")
+                    }
+                    other => codec_error(other),
+                })?;
+            if let Some(message) = message {
+                return Ok(message);
             }
         }
     }
@@ -377,11 +382,8 @@ fn invalid_data(message: &'static str) -> io::Error {
 
 fn codec_error(error: CodecError) -> io::Error {
     match error {
-        CodecError::UnexpectedReportSize { .. } => {
-            invalid_data("could not read a complete KeepKey report")
-        }
-        CodecError::InvalidReportPrefix { .. } => invalid_data("unexpected KeepKey report prefix"),
-        CodecError::InvalidFrameMagic => invalid_data("missing KeepKey frame magic"),
+        CodecError::ShortReport(_) => invalid_data("could not read a complete KeepKey report"),
+        CodecError::InvalidHeader => invalid_data("missing KeepKey frame magic"),
         CodecError::PayloadTooLarge { .. } => invalid_data("KeepKey frame is too large"),
         other => io::Error::new(io::ErrorKind::InvalidData, other),
     }
@@ -437,7 +439,7 @@ mod tests {
                 ..DebugLinkState::default()
             }
             .encode_to_vec();
-            for report in encode_v1(102, &payload).unwrap() {
+            for report in encode(102, &payload).unwrap() {
                 peer.send_to(&report, client).await.unwrap();
             }
         });

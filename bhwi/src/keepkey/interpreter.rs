@@ -392,6 +392,7 @@ mod tests {
         MultisigAddressType, MultisigDisplayAddress, Recipient, Response, Transmit,
     };
     use crate::keepkey::ManagementContext;
+    use crate::trezor::interpreter::{encode, frame_buffer};
     use bitcoin::absolute::LockTime;
     use bitcoin::transaction::Version;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
@@ -402,16 +403,16 @@ mod tests {
     use pb::tx_request::RequestType;
     use prost::Message as _;
     use protobuf::{Message as _, MessageField};
-    use trezor_client::{TrezorMessage, protocol};
+    use trezor_client::{TrezorMessage, protocol::v1};
 
     type Interp = KeepKeyInterpreter<Command, Transmit, Response, Error>;
 
     fn framed<M: TrezorMessage>(message: &M) -> Vec<u8> {
-        protocol::encode_message(message).unwrap()
+        encode(message).unwrap()
     }
 
     fn keepkey_frame(message_type: api::MessageType, message: &impl prost::Message) -> Vec<u8> {
-        protocol::frame(message_type as u16, &message.encode_to_vec()).unwrap()
+        api::encode(message_type, message).unwrap()
     }
 
     fn features() -> proto::Features {
@@ -432,7 +433,7 @@ mod tests {
 
     fn device_frame(transmit: Transmit) -> (u16, Vec<u8>) {
         assert!(matches!(transmit.recipient, Recipient::Device));
-        let (kind, payload) = protocol::parse_frame(&transmit.payload).unwrap();
+        let (kind, payload) = v1::parse_frame(&transmit.payload).unwrap();
         (kind, payload.to_vec())
     }
 
@@ -526,7 +527,8 @@ mod tests {
         for kind in [api::MessageType::Features, api::MessageType::Failure] {
             let mut interp = Interp::default();
             interp.start(Command::GetVersion).unwrap();
-            let frame = protocol::frame(kind as u16, &[0x80]).unwrap();
+            let mut frame = frame_buffer(kind as u16, 1).unwrap();
+            frame.push(0x80);
             assert!(matches!(
                 interp.exchange(frame),
                 Err(e) if e.kind() == ErrorKind::Serialization

@@ -1426,7 +1426,9 @@ mod tests {
 
     #[cfg(feature = "trezor")]
     fn trezor_reply(message_type: u16, payload: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-        Ok(trezor_client::protocol::frame(message_type, payload).expect("valid Trezor fixture"))
+        let header = trezor_client::protocol::v1::frame_header(message_type, payload.len())
+            .expect("valid Trezor fixture");
+        Ok([header.as_slice(), payload].concat())
     }
 
     #[cfg(feature = "trezor")]

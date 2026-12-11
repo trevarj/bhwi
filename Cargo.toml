@@ -40,4 +40,4 @@ serde_cbor = "0.11.2"
 thiserror = "1"
 tokio = "1.0"
 tokio-util = "0.7"
-trezor-client = { git = "https://github.com/trevarj/trezor-firmware", rev = "323591cca02c054f884e55937e4da9fc6d44bc8d", default-features = false }
+trezor-client = { git = "https://github.com/trezor/trezor-firmware", rev = "df7092f4d95ee43f18dc6ed7b43f79ccad63dfc0", default-features = false }

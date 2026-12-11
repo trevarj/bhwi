@@ -3,12 +3,11 @@ use std::net::UdpSocket as StdUdpSocket;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
-use trezor_client::protocol::encode_v1;
+use trezor_client::protocol::v1::{REPORT_LEN as REPORT_SIZE, encode};
 
 pub const DEFAULT_DEBUGLINK_ADDR: &str = "127.0.0.1:21325";
 
 const DECISION: u16 = 100;
-const REPORT_SIZE: usize = 64;
 
 // DebugLinkDecision.button, protobuf field 1, varint.
 const BUTTON_TAG: u8 = 0x08;
@@ -78,7 +77,7 @@ pub fn drive_model_t_recovery(pin: &str, mnemonic: &str) -> io::Result<()> {
 }
 
 fn decision_reports(payload: &[u8]) -> impl Iterator<Item = [u8; REPORT_SIZE]> + '_ {
-    encode_v1(DECISION, payload).expect("debuglink decision payload fits the wire format")
+    encode(DECISION, payload).expect("debuglink decision payload fits the wire format")
 }
 
 pub struct DebugLink {
